@@ -1,0 +1,147 @@
+# sady
+
+`sady` runs agent workloads in hardened, unprivileged containers and audits
+their containment while they run.
+
+It does two things, in this order:
+
+1. **Start the container locked down.** A read-only rootfs, a non-root user,
+   every capability dropped except a short allowlist, `no-new-privileges`, an
+   explicit seccomp profile, private pid/ipc/uts/cgroup namespaces, and a
+   minimal set of host mounts. The exact argument vector is derivable from a
+   spec file and printed by `sady print-args`.
+2. **Keep checking while it runs.** Every few seconds it re-reads the
+   container's real state through `podman inspect` and reads the host's view of
+   the workload out of `/proc`, then reports anything that deviates from the
+   policy the spec asked for.
+
+The second half is the point. Starting a container hardened is a one-shot
+event; an agent that runs for hours is exposed to drift, and the things worth
+alerting on are invariants, not exploits: a process in the container appearing
+in a *host* namespace, container-root turning into real host root, a mount that
+was not there at startup, a writable path nobody declared.
+
+## Quick start
+
+```sh
+mkdir -p /var/lib/sady/scratch
+cp examples/agent.yaml spec.yaml   # then edit image, scratch path, command
+
+go build -o sady ./cmd/sady
+
+./sady print-args -f spec.yaml            # see exactly what will be run
+./sady run       -f spec.yaml             # start and supervise
+./sady verify    -f spec.yaml             # audit a container already running
+./sady checks                           # list the checks that get applied
+```
+
+Exit codes: `0` nothing high or worse, `1` a high finding, `2` a critical
+finding, `3` the monitor itself failed.
+
+## What the report looks like
+
+Findings carry a severity, the check that produced them, a resource, and the
+evidence behind them. Approved exceptions are reported too, at `info`, so the
+writable surface is never implicit:
+
+```text
+[info]  filesystem/filesystem.mounts /scratch: approved exception: /var/lib/sady/scratch
+        is writable at /scratch inside the container
+        declared reason: agent workspace, persisted between runs; the workload can
+        create, modify and delete anything in this path
+[low]   filesystem/filesystem.tmpfs /tmp: writable tmpfs at /tmp (rw,nosuid,nodev,noexec,size=64m)
+[high]  filesystem/filesystem.mounts /data: undeclared mount /srv/data writable at /data
+[crit]  boundary/boundary.namespace_leak mnt: container process joined the host mnt namespace
+```
+
+`--format json` emits one JSON document per verification pass (newline
+delimited), which is what a remote collector should consume.
+
+## Checks
+
+| Check | Reports |
+|---|---|
+| `identity.user` | container running as root, or as the image default (usually root) |
+| `privilege.privileged` | the container is privileged at all |
+| `privilege.capabilities` | forbidden capabilities (critical) and anything outside the allowlist |
+| `privilege.no_new_privileges` | missing `no-new-privileges` |
+| `privilege.seccomp` | requested profile not active, or no profile recorded at all |
+| `privilege.apparmor` | explicitly unconfined profile |
+| `privilege.selinux` | unconfined or missing process label |
+| `filesystem.rootfs` | writable rootfs |
+| `filesystem.mounts` | host runtime sockets, host root, sensitive host paths, undeclared and writable-when-should-be-read-only mounts, plus the approved writable exceptions |
+| `filesystem.mount_options` | shared/slave propagation that can leak mounts to the host |
+| `filesystem.devices` | raw block devices, `/dev/mem`-style nodes, undeclared device nodes |
+| `filesystem.tmpfs` | writable in-memory filesystems, and exec-enabled ones |
+| `isolation.namespaces` | pid/ipc/uts/cgroup not private |
+| `isolation.network` | host network namespace |
+| `isolation.userns` | host user namespace, which turns container-root into host-root |
+| `boundary.namespace_leak` | a container process sitting in a **host** namespace |
+| `boundary.credentials` | container process running as real host uid 0 |
+| `boundary.mount_drift` | a mount that appeared after startup |
+| `runtime.liveness` | exited, crash-looping, unexpected restarts |
+| `runtime.resource_limits` | no pid limit |
+
+Boundary checks that cannot be evaluated report `cannot verify ...` rather than
+silently passing. A monitor with no view of the host side of the container is
+itself a blind spot.
+
+## Layout
+
+```
+cmd/sady                 CLI: run, verify, print-args, checks, version
+internal/spec            the spec file: workload, policy, monitor settings
+internal/harden          spec -> hardened engine arguments
+internal/engine          the engine boundary: State, Engine interface
+internal/engine/podman   podman adapter, incl. inspect decoding
+internal/verify          the checks and the host prober
+internal/hostproc        /proc reads: namespaces, credentials, mount table
+internal/report          severity -> log level, dedup, exit codes, rendering
+internal/monitor         the supervision loop
+integration              tests that use a real podman
+```
+
+Two design rules hold the shape together:
+
+- **The spec is the only source of truth.** It is used once to render engine
+  arguments and again as the expected baseline that live state is compared
+  against. A gap between the two is a bug in the engine adapter, and the
+  mount/identity checks make it visible.
+- **Checks are pure.** A check takes observed state and returns findings. It
+  never shells out and never mutates anything, so the whole check set is
+  testable against recorded `podman inspect` output with no container
+  involved.
+
+## Extending
+
+- **Another engine:** implement `engine.Engine` and map its inspect output
+  onto `engine.State`. Nothing above the boundary changes.
+- **Another check:** write a `CheckFunc` (or any `Check`), add it to
+  `verify.DefaultChecks`, and give it a test. Choose the severity by what the
+  condition enables, not by how alarming it sounds: a missing pid limit is a
+  DoS surface, not an escape.
+- **Remote reporting:** `monitor.Options.OnPass` hands you every report; the
+  `report` package already knows how to render it as JSON.
+- **Stronger isolation:** `spec.Policy` and the args renderer are the seam.
+  Switching to a gVisor or Kata runtime is a renderer change plus a new
+  `runtime.*` check, not a redesign.
+
+## Tests
+
+```sh
+go test ./...                        # unit tests, no container needed
+go test -tags integration ./...      # real containers via podman
+```
+
+## Known limits
+
+- Egress policy is recorded in the spec and verified only as "not the host
+  network namespace". Actual filtering belongs on the host (nftables), which
+  this project does not manage.
+- Mount drift compares against the mount table observed on the first
+  verification pass. A container that is tampered with between start and that
+  first pass is not detected by this check.
+- Host-side namespace comparison uses pid 1, falling back to the monitor's own
+  namespaces when pid 1 is unreadable.
+- This is namespace isolation, not a hypervisor boundary. A threat model that
+  includes deliberate kernel exploitation against the agent wants a microVM.

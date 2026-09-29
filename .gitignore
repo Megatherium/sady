@@ -1,0 +1,11 @@
+# Binaries
+/sady
+*.test
+*.out
+
+# Logs
+*.log
+error.log
+
+# Caches and local tool state
+.crush/

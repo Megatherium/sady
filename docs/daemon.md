@@ -1,0 +1,562 @@
+# `sady daemon` — host monitor design
+
+`sady run` currently starts a detached Podman container and checks its init
+process and engine state until the container exits. This design adds a host
+daemon that watches registered agent workloads, detects attempted and observed
+boundary violations, and can contain a workload when the evidence is strong.
+
+The signal catalogue comes from [1.md](1.md) and [2.md](2.md). Those notes use
+LXC examples; this repository currently runs Podman. The daemon must resolve
+Podman cgroups, namespaces, labels and network mode from the *actual* container
+rather than assuming LXC paths or that every host runs Falco. The host shares
+its kernel with the workload. No host resident sensor can guarantee detection
+or containment after a kernel or host root compromise.
+
+## 1. Contract and threat model
+
+- The daemon supervises containers created by `sady run` and explicitly
+  adopted containers whose identity and policy can be verified. Merely seeing
+  an arbitrary container on the host does not make it a managed target.
+- It verifies hardening already expressed by `spec.Spec`: rootless or otherwise
+  unprivileged user namespace mapping, read-only rootfs, minimal mounts and
+  devices, dropped capabilities, seccomp, a confined LSM profile where the host
+  provides one, and no exposed engine socket. `sady run` continues to enforce
+  these at creation. A daemon finding cannot repair a weak launch.
+- It combines available host event streams with periodic `/proc` and Podman checks.
+  A denied escape attempt and a successful boundary crossing are different
+  findings. Missing visibility is a finding, never a clean pass.
+- It can freeze or kill the *container's current cgroup* and optionally cut
+  its network path. A process that already migrated out of that cgroup, or a
+  kernel exploit, may survive. The action result must say what was confirmed.
+- Evidence is sent to a remote collector when configured. A collector must
+  implement heartbeat expiry and delivery acknowledgement; local spooling
+  alone does not protect evidence from a host compromise.
+
+The immediate threat model is hostile dependencies, prompt injected commands,
+and arbitrary code run by an agent. Deliberate kernel exploitation calls for a
+VM boundary. The daemon improves detection and response on a shared kernel;
+it does not turn a container into a VM.
+
+## 2. Evidence and coverage model
+
+Do not select a single “best tier” for a capability and discard the others.
+An event stream can catch a short lived attempt; a poll can catch a persistent
+state that the stream missed. Keep both, and record their distinct limits.
+
+Each mechanism has `available`, `active`, `healthy`, `loss_count`, `scope`, and
+`last_event_or_check`. A startup probe is `active` only after a real attach,
+subscription, or harmless test event succeeds. Reprobe on startup, target
+registration, explicit request, configuration change, and source failure;
+check source health continuously. Kernel version, an executable on `PATH`, or
+the existence of a pseudo-file only justify *trying* the mechanism.
+
+| Signal | Preferred source | Fallback and limit |
+|---|---|---|
+| Syscalls and task identity | Tested host eBPF tracepoints/LSM hooks, or a validated Falco/Tetragon event feed | Audit rules and ingest when permitted; otherwise no event-time view. Polling cannot reconstruct attempts. |
+| Namespace and credentials | Event-time observation plus `/proc` of all attributable live tasks | `/proc` polling alone; may miss a short lived crossing or a process that leaves the tracked cgroup. |
+| Seccomp and LSM denials | Audit stream with target attribution | Journal ingest when the host logs those denials; disabled or unlogged seccomp decisions are invisible. |
+| Host-only canary access | Tested fanotify permission events or attributable audit/eBPF filesystem events | inotify can report an access but has no initiating PID and cannot authorize automatic action alone. |
+| Egress attempt | Host nftables rule with a target-specific match and counter/log record | Conntrack only sees flows that reach conntrack, usually successful or sufficiently advanced; rootless `pasta`/`slirp4netns` attribution needs a tested mapping. |
+| Containment | Tested cgroup v2 freeze/kill for the exact target path; engine pause/kill | A tested v1 freezer can freeze its hierarchy, but v1 has no equivalent atomic `cgroup.kill`. All methods miss processes that already moved away. |
+| Remote evidence | Authenticated, acknowledged collector stream and heartbeat | Bounded local spool; loss of remote delivery is reported. |
+
+Capability results distinguish `absent`, `blocked`, `failed`, `active`, and
+`degraded`. Report a blind spot by *lost detection objective* (for example,
+“no event-time namespace observation”), not one low severity finding for each
+missing optional probe. Do not rank severity solely by which sensor failed.
+Report probe error, current fallback, scope, and whether auto-action is still
+armed. Polling requires readable host `/proc` and a working engine inspect; it
+is not universally privilege free.
+
+`internal/verify` remains the policy verifier for snapshots. A new event
+reducer checks temporal facts such as attempted `setns` or denied `bpf`.
+Events must not be forced into a synthetic `verify.Input`: that type represents
+one inspected state and cannot express a syscall result, target fd, process
+lineage, or a denial. Both paths emit `finding.Finding` with a shared rule ID,
+target identity, source, event time, observed fields and confidence. A poll
+finding and an event finding may corroborate each other, but need not have
+identical severity or evidence.
+
+## 3. Registration and attribution
+
+### Launch handshake
+
+The current `Engine.Run` uses detached `podman run --replace`; the daemon cannot
+claim coverage during that launch if it only registers after `Run` returns.
+Change the run path as follows:
+
+1. `sady run` validates the spec, renders the exact engine args and asks the
+   daemon to `prepare` before starting. The daemon returns a random per-launch
+   ID and states whether mandatory sensors and the configured collector are
+   ready. A strict policy refuses launch if they are not; the default reports
+   a visible local-only downgrade.
+2. The client launches with labels for the launch ID and policy digest. Labels
+   aid discovery; they are not authentication. Record Podman invocation
+   options and renderer version as well as the spec digest. Rendered args are
+   checked against the submitted spec, but the client still controls both.
+   Managed launches reject raw engine arguments that the daemon cannot
+   validate against host policy. Do not let `--replace` remove a live bound
+   target; a replacement requires an explicit stop/finalize first.
+3. Immediately after start, the client sends the immutable container ID. The
+   daemon independently inspects that ID using the correct Podman user/store,
+   verifies labels, started time, init PID and cgroup path, and takes the first
+   host snapshot. Never use the reusable container name as an action target.
+   A failed binding is a finding and cannot arm containment.
+4. The daemon reconciles Podman events and inspections until the container
+   exits. Client heartbeat loss does not unregister a live container. A
+   graceful client exit does not end daemon supervision while it still runs.
+
+After binding, the daemon is the sole containment decision maker. Refactor
+the current `monitor.Monitor` action path so the local loop reports findings
+but cannot independently freeze a target under a different threshold. If no
+daemon binds, retain the explicitly configured local action policy and report
+that there is no daemon event coverage or remote heartbeat.
+
+There remains a gap between process start and the first successful binding
+unless a launch wrapper or runtime hook supplies trustworthy identity before
+execution. Record that gap in the coverage report. For a policy requiring
+continuous event coverage, implement and test such a hook before claiming the
+guarantee; otherwise refuse to launch under that policy.
+
+If a strict launch starts but `bind` fails, stop the exact new container ID
+within a deadline, verify exit, and report the exposure window and any failed
+stop. A post-start binding failure cannot be turned into a pre-start refusal.
+For a non-strict launch, explicitly switch to local-only monitoring and its
+configured local action policy.
+
+Use a versioned Unix socket with `SO_PEERCRED` and restrictive filesystem
+permissions. A user may register only containers in the Podman store they own;
+the daemon must authorize **each** command (`prepare`, `status`, `reprobe`,
+`reset`, `unfreeze`, `adopt`) separately. A global bearer token stored beside
+the socket adds little: a caller able to read it can replay it, and a kernel
+keyring does not “seal” a token against host root. Omit that token. Do not
+allow an untrusted client to choose a weaker policy, broaden `allow_users`,
+or request arbitrary engine actions. A root daemon must treat engine inspect
+data, labels, spec paths and client messages as untrusted input.
+
+### Task identity
+
+Primary attribution uses the observed cgroup v2 ID/path at event time and
+the exact container ID. On v1, resolve each relevant hierarchy and mark
+cross-hierarchy ambiguity as degraded coverage. Track each process by host
+PID *and* start time (or a pidfd where possible), parent linkage, initial
+cgroup, and namespace inodes. Refresh this graph from fork/exec/exit events
+and `/proc` scans. This helps follow a descendant if it moves to another
+cgroup, but cannot guarantee attribution after lost events or a kernel
+compromise. A PID or cgroup path alone can be reused. A UID or audit `auid`
+alone is not a target identifier.
+
+At registration, record the host namespace inodes and the target init's
+namespace inodes, user mapping, and allowed exceptions. Compare **every
+attributable live task**, not only the init process, to host namespaces. A
+workload may create private namespaces. Entry into a host namespace that was
+not an approved launch configuration is high confidence evidence; a container
+intentionally configured for host networking must not trigger that rule.
+Host UID 0 is meaningful only after reading credentials from the host's
+namespace and comparing them with the expected UID map. Capture read errors
+and scan gaps as unknown, not clean.
+
+On restart, reconcile recorded launch IDs against live containers in the
+authorized Podman stores, then rebuild process identities. Do not trust labels
+or a client supplied baseline alone. A baseline captured *after* the workload
+began cannot prove there was no early mount or namespace change. Retain the
+gap and the last remotely acknowledged event sequence in the report.
+
+## 4. Detection policy
+
+Rules are scoped to a target only after attribution. Event evidence includes
+PID/start time, target ID, cgroup/namespace at event time, syscall result,
+resolved object where available, sensor and loss status. Path strings from
+syscall arguments are untrusted: use kernel resolved objects or filesystem
+watch identities when possible. A failed syscall is an *attempt*, not proof
+of access. An unattributable critical host event is sent as a host alert, not
+silently assigned to a nearby container.
+
+| Event or invariant from `1.md`/`2.md` | Response |
+|---|---|
+| Unapproved task in host mount, PID, user, net or cgroup namespace; host UID 0 outside expected mapping | Critical, eligible for containment with verified identity. |
+| Attributed access to a host-only canary | Critical, eligible for containment if the canary was proven absent from container mounts and the sensor supplies a reliable task identity. |
+| Write to v1 `release_agent`/`notify_on_release`, foreign `cgroup.procs`, `/proc/sys/kernel/core_pattern`, or other protected host kernel state | Critical when the resolved object is host owned and the write succeeds; failed attempts remain high. |
+| Cross-boundary `ptrace` or `process_vm_writev`, raw block device or `/dev/mem` access, host engine socket access | Critical on confirmed target/object match; failed attempts high. |
+| `init_module`, `finit_module`, `kexec_load`, unexpected `CAP_SYS_ADMIN`/`CAP_SYS_MODULE`/`CAP_MKNOD`/`CAP_BPF` | Critical for a successful host-affecting operation or capability in the initial user namespace; unexpected capability confined to a private user namespace is drift requiring investigation. Attempted denied syscall is high. |
+| `setns`, `unshare`, `mount`, `pivot_root`, `mknod`, `bpf`, `perf_event_open` without a proven host target | Record attempts and correlate; never auto-contain from one ordinary call. |
+| Seccomp, AppArmor or SELinux denial | Record and correlate with target; a burst or sequence is high. Denial logging requires the policy and host audit path to emit it. |
+| New device node or mount not in the pre-start/declared baseline | High pending object verification; promote if it exposes a protected host device or path. |
+| Host SSH/API/LAN/metadata egress contrary to policy | High attempted connection; enforcement depends on a separately verified host rule. |
+
+Use a bounded per-target sequence window, for example a denied `setns`
+followed by observed host namespace entry, or a host proc mount followed by a
+successful host `core_pattern` write. Preserve every contributing event.
+Sequences must match event order and successful/failed results. Canaries and
+host namespace entry are already strong enough without a sequence. Suppress
+expected setup events by a documented, short launch phase; do not whitelist
+everything emitted by a process merely because it is young.
+
+### Event sources
+
+- **eBPF or existing sensor.** Prefer tracepoints and verified LSM hooks for
+  needed fields. `CAP_BPF`, `CAP_PERFMON`, BTF, lockdown policy and LSM order
+  are probe inputs, not proof a program can load. Attempt the actual attach,
+  emit a harmless test event, and track ring/perf buffer losses. BPF ring
+  buffers are bounded and can drop records. Falco/Tetragon interop is an
+  adapter for a *documented, configured output* with equivalent fields; no
+  generic gRPC stream is assumed. Interop may have weaker attribution.
+- **Audit/LSM/seccomp.** Install narrowly scoped `sady_*` audit syscall and
+  path rules only in explicit manage mode, after checking audit is enabled,
+  mutable and not controlled by an operator policy. Include native syscall
+  architectures present on the host. Audit cannot generally filter by
+  container cgroup in a portable rule; ingest events and correlate using
+  PID/start time and cgroup snapshots, with an `unknown` result when that
+  fails. Do not filter `auid!=0`: container tasks often inherit an unset or
+  shared login UID. Prefer audit multicast with `CAP_AUDIT_READ`; coordinate
+  with auditd and observe backlog/lost counters. Journal/file ingest is a
+  degraded fallback with measured gaps. Never overwrite or silently reload
+  the operator's audit rules.
+- **Canaries.** Create root-owned, empty, harmless, unpredictable files on
+  host-only paths such as `/root`, `/etc`, and `/var/lib`; use a safe creation
+  method that rejects symlink traversal and verify they are absent from the
+  target's mount view. They contain no real credentials. Watch the actual
+  inode/filesystem object. Test fanotify permission mode with
+  `CAP_SYS_ADMIN`, response latency and a fail-open/fail-closed policy before
+  arming denial. A listener that dies must be treated as lost enforcement.
+  Audit/eBPF can observe access after the fact. inotify reports access
+  without a PID and cannot drive a targeted
+  freeze. Watch old canaries through rotation, with a bounded retention plan.
+- **Network.** A host nftables rule can enforce and log a scoped destination
+  policy when the target's packet identity is stable and tested. Conntrack is
+  contextual telemetry, not proof a denied connection was attempted. For
+  rootless `pasta`/`slirp4netns`, verify which process/mark/interface remains
+  attributable on this host before advertising coverage. The spec's
+  `allowed_egress` currently documents intent; a daemon must not claim it is
+  enforced until a corresponding host rule is installed and tested.
+- **Polling.** Keep the existing verifier pass, but extend host probing from
+  container init to all attributable tasks and detect PID reuse. Inspect
+  namespace, credentials, cgroup, capabilities, mount table and device
+  exposure. Interpret `CapEff` in the process's user namespace; it does not
+  by itself prove hostwide capability. Poll/stream disagreement triggers an investigation finding with
+  both timestamps and scopes; timing differences are not automatically
+  sensor tampering.
+
+## 5. Interdiction
+
+Only an allowlisted critical rule with verified target identity may auto-act.
+The shipped configuration is observe-only. Operators explicitly enable
+`freeze` for canary access and unexpected host namespace entry after testing
+their host. `mount`, `unshare`, `setns`, one denial, or a missing sensor never
+trigger automatic containment by themselves. Loss of sensors can instead
+block new strict launches.
+
+Action sequence:
+
+1. Persist and attempt remote delivery of the evidence and the proposed
+   decision; do not wait indefinitely for the collector. Mark the target
+   untrusted and prevent a second simultaneous action.
+2. Where a verified host firewall rule exists, cut target egress promptly;
+   do not assume a freeze stops already established network effects.
+3. Freeze the exact cgroup v2 path or pause the exact container ID. On a v1
+   host with a working freezer, use its exact target hierarchy. Verify
+   `cgroup.events:frozen=1`, v1 `freezer.state=FROZEN`, or engine state with
+   a deadline; a successful write is not a completed freeze. On failure,
+   report it and consider the configured kill fallback. `cgroup.kill` kills
+   only tasks still in that cgroup subtree; engine kill and v1 process
+   iteration have the same escaped-process limitation.
+4. Record the result, remaining attributable tasks outside the cgroup, and
+   any uncertainty. Do not auto-kill a purported escaped host PID from a
+   single namespace/cgroup match. A separate, explicitly enabled response
+   requires PID identity revalidation and independent corroboration.
+
+Actions are idempotent per incident and tied to immutable container ID plus
+launch ID; an operator resets or unfreezes them. A daemon restart must not
+silently rearm or unfreeze. A frozen workload might remain running indefinitely
+if the daemon dies; the operator needs an out-of-band unfreeze procedure.
+Containment never reports “escape stopped” unless every attributable escaped
+task was accounted for, which generally cannot be guaranteed.
+
+## 6. Operation and failure behavior
+
+- Collector records use monotonically increasing per-host sequence numbers,
+  boot ID, event time, send time, target ID, source health and drop counters.
+  Require authenticated transport, acknowledgements and a bounded, durable
+  spool. Send heartbeat every 10 seconds and alert remotely on expiry,
+  counter jumps, source loss, or delivery backlog. A zero-event period alone
+  is ambiguous; use explicit heartbeat/source health to identify silence.
+- Rate-limit and deduplicate findings by rule and target while preserving
+  counts and first/last times. Never rate-limit away a loss counter or action
+  result. Overfull event queues and audit/BPF drops are visibility failures.
+- Reconcile live engine state even if the client socket disappears. If the
+  Podman store or engine is unavailable, report which checks stopped. A daemon
+  restart, changed audit policy, removed canary, missing namespace reference,
+  unreadable `/proc`, or changed network rule causes a coverage transition
+  and a remote alert. Do not silently reinstall operator-managed policy.
+- Scope policy management narrowly: audit and nftables installation are
+  separate explicit options, with owned rule identifiers, dry-run previews,
+  rollback on partial install, and checks that operator rules remain intact.
+  Never chmod cgroup pseudo-files to “fix” a v1 release-agent exposure.
+  Report the dangerous mount/ownership and fix the container's mount and
+  privilege configuration instead.
+
+Example daemon configuration (schema to implement):
+
+```yaml
+socket: /run/sady/daemon.sock
+state_dir: /var/lib/sady
+allowed_users: [1000]          # authorize against each user's Podman store
+launch:
+  on_daemon_absent: warn_local  # or refuse
+  require_continuous_events: false
+sources:
+  audit_manage: false
+  nft_manage: false
+  prefer: [ebpf, external_sensor, audit, poll]
+canary:
+  enabled: true
+  paths: [/root, /etc, /var/lib]
+collector:
+  url: https://logs.internal:8443/sady
+  heartbeat: 10s
+  max_spool_bytes: 1073741824
+interdict:
+  action: log               # log | freeze | kill
+  auto_rules: [canary.access, boundary.host_namespace]
+  require_confirmed_identity: true
+```
+
+Per-workload spec additions may require the daemon, event-time coverage,
+canary attribution, or remote delivery before launch. Such requirements may
+only strengthen the daemon's host policy. The binding response lists each
+requirement and the mechanism that satisfies it; unmet strict requirements
+refuse launch rather than silently falling back to polling.
+
+The daemon should run with only the privileges its enabled probes and actions
+need. A rootful service is a high-value attack surface: validate paths and
+message sizes, avoid shell command strings, bind to a dedicated Unix socket,
+and keep collector credentials outside the container mount set. Rootless
+operation is useful but may lack hostwide audit, fanotify permission events,
+firewall control and cross-user `/proc` access; show those exact gaps.
+
+## 7. Implementation architecture
+
+### Process and ownership boundaries
+
+Ship one `sady` executable with `run`, `verify`, `daemon` and operator
+subcommands. The service invokes `sady daemon`; a normal user invokes
+`sady run`. These are separate OS processes with their own credentials.
+Keep the service executable root-owned and unwritable by workload users.
+There is no daemon self-exec of `sady run`, and shared packages must not do
+privileged work during initialization. A second daemon binary would add
+packaging and version coordination without adding a process boundary now.
+Revisit a split if the privileged service needs an independently updated or
+materially smaller artifact. A running daemon may still be older than a
+newly installed CLI, so the socket protocol needs version negotiation in
+either layout.
+
+One `sady daemon` process runs on the host. `sady run` remains the workload
+launcher and CLI reporter. The daemon owns the Unix socket, target registry,
+host sensors, per-target polling, findings, remote delivery, and every
+containment decision for a bound target. Podman remains the authority for
+container lifecycle facts. The collector is an independent service; the
+daemon cannot configure its deadman alert from the host it watches.
+
+```text
+sady run -- prepare --> daemon control API -- policy/coverage --> run
+    |                                                        |
+    +-- Podman run with launch labels --> bind(container ID) -+
+                                  |
+          Podman inspect/events ------> target registry <------ host /proc
+                                            |
+ audit / eBPF / canary / network --> source supervisor --> attribution
+                                            |                  |
+                                            +--> snapshot + event evaluation
+                                                          |
+                                                   findings + coverage
+                                                          |
+                                               incident decision (one owner)
+                                                /                 \
+                                       action executor       durable outbox
+                                                              |
+                                                       remote collector
+```
+
+Treat all client messages, Podman metadata, process paths, and sensor payloads
+as untrusted. The socket authorizes a peer and its Podman store; target binding
+still requires an independent inspect. Sensor events enter the policy engine
+only after normalization and attribution. The action executor accepts only a
+persisted decision containing an immutable target identity, never a free-form
+PID, name, cgroup path, or shell command from the API.
+
+For a rootless Podman store, resolve the operator-configured endpoint and
+owner from the authenticated peer; never accept an arbitrary socket or store
+path supplied by the client. Inspect data is corroborated with host PID,
+cgroup and namespace facts before it becomes action authority. If the store
+cannot be inspected in that context, binding remains unavailable.
+
+### Package map and interfaces
+
+| Package | Owns | Does not own |
+|---|---|---|
+| `cmd/sady` | `daemon`, `status`, `reprobe`, `reset`, `unfreeze` CLI commands and `run` integration | Policy evaluation |
+| `internal/daemon/protocol` | Versioned, length-limited socket messages, peer credentials and per-method authorization | Podman or kernel reads |
+| `internal/daemon/config` | Host policy, per-workload stronger requirements, validation and effective-policy calculation | Runtime capability claims |
+| `internal/daemon/registry` | Target state machine, immutable identity and reconciliation | Sensor-specific parsing |
+| `internal/daemon/store` | Crash-consistent registry/incident journal and collector outbox cursor | Severity decisions |
+| `internal/engine/podman` | Run with labels, inspect/list/events/action by immutable ID in an authorized store | Daemon policy |
+| `internal/daemon/source` | Source lifecycle, active probes, bounded ingestion, health and drop accounting | Findings or actions |
+| `internal/daemon/identity` | PID/start-time graph, cgroup/namespace attribution and scan coverage | Policy severity |
+| `internal/daemon/evaluate` | Snapshot checks, event rules, correlations, coverage findings and incident candidates | Engine actions or network writes |
+| `internal/daemon/action` | Idempotent, verified freeze/kill/network actions by target identity | Deciding if a finding merits action |
+| `internal/daemon/collector` | Sequenced durable outbox, delivery acknowledgements and heartbeat | Target attribution |
+
+Use narrow interfaces at the boundaries: `EngineInventory` adds `InspectID`,
+`ListManaged` and lifecycle events without forcing unrelated engines to
+implement them; `Source` exposes `Probe`, `Start`, `Health` and `Stop`;
+`IdentityResolver` returns `matched`, `ambiguous` or `unknown` with evidence;
+`ActionExecutor` returns a verified result. Source-specific code belongs in
+adapters under `source/` (audit, eBPF, fanotify, network, external sensor).
+The core should be testable with recorded inspect snapshots and event traces.
+
+### Data contracts
+
+The versioned socket API has `prepare`, `bind`, `status`, `reprobe`, `reset`
+and `unfreeze`. `prepare` includes the spec, exact rendered argv, renderer
+version, Podman invocation options, store identity and requested coverage.
+Its response includes an expiring launch ID, effective policy, coverage
+decision and missing requirements. `bind` includes that launch ID and full
+container ID.
+The daemon recomputes the digest, inspects the ID, and returns either a bound
+target key or a precise rejection. Rejections never quietly turn a strict
+launch into local-only monitoring. `status` is read-only; `reset` and
+`unfreeze` require stronger authorization than registration.
+
+```go
+type TargetKey struct {
+    BootID, StoreID, ContainerID, LaunchID string
+    StartedAt time.Time
+}
+
+type Observation struct {
+    ID, Source, SourceEventID, Kind string // SourceEventID may be empty
+    SeenAt, SourceTime time.Time
+    PID int // zero when unavailable
+    PIDStartTicks, CgroupID uint64 // zero when unavailable
+    NamespaceIDs map[string]uint64
+    Result string // attempted, denied, succeeded, or observed state
+    RawPath string
+    ObjectDevice, ObjectInode uint64 // zero when not resolved
+    Payload map[string]string
+}
+
+type Attribution struct {
+    Target *TargetKey
+    Confidence string // matched, ambiguous, unknown
+    Evidence []string
+}
+```
+
+The source never invents a target ID. `Observation` retains its raw evidence
+and source sequence so a late process scan can improve attribution, but only
+the attributed record enters a target's correlation window. Unknown events
+remain host alerts and can be revisited within a bounded retention period.
+Findings have stable rule IDs, target key, source, observation IDs, coverage
+state, and the evidence used to assign severity. Policy uses event time for
+ordering and a bounded monotonic receive-time window for expiry; wall-clock
+jumps must not reorder incidents. Duplicate source records are deduplicated
+by source ID plus a native event ID when one exists. Otherwise assign a
+unique ingress ID and preserve each record; the same object can be accessed
+repeatedly.
+
+### Target lifecycle and scheduling
+
+`prepared -> binding -> monitoring -> stopped -> finalized` is the normal
+lifecycle. Incident state is orthogonal: monitoring continues while an
+incident is open or after an action. An expired `prepared` launch is
+abandoned. A bind failure is recorded as `unbound`, with no action authority.
+Client disconnect does not change `monitoring`. Podman exit moves a target to
+`stopped` only after a final inspect and evidence flush. Restart replays the
+journal, inspects every
+live bound ID in its authorized store, and marks uncertain identity as
+`unbound`; it does not silently rearm an incident. A reused name or a new
+container ID is a new target.
+
+The daemon runs one source instance per host mechanism, not per container.
+Each source writes to a bounded ingress queue; a full queue increments a
+source-specific lost counter and changes coverage immediately. Never block a
+kernel callback on the collector. Fanotify permission responses use their own
+bounded deadline path and configured failure policy; they cannot wait for the
+general event queue. Registry and policy transitions are serialized per
+target; slow Podman inspection and remote I/O run in bounded workers.
+Schedule one poll per target at its spec interval, coalesce overdue passes,
+and bound inspect/proc time. A slow target must not stall other targets or
+heartbeats. Each pass reports the number of tasks found, tasks unreadable,
+scan duration, and the last successful scan time.
+
+The current `verify.Verifier` stores its first observed mount table. Move
+baseline ownership to the target registry, give it a capture timestamp and
+trust level, and feed immutable snapshots into pure checks. The first
+post-start snapshot is only a baseline for *later* drift. It cannot certify
+what happened before capture. Never share a mutable verifier baseline across
+targets. Extend host probing to all attributable tasks while retaining the
+existing init-process checks for compatibility with `sady verify`.
+
+### Durability, coverage and decisions
+
+Use one local writer for a framed, checksummed, append-only journal and
+outbox, with replay up to the last valid frame after a crash. Fsync identity
+bindings, incident intents, action results, and remote acknowledgement
+cursors; batch ordinary observations within a documented loss bound. Assign
+collector sequence numbers when records enter the durable outbox. Replay
+unacknowledged records in order after restart and compact only acknowledged
+segments. Bound disk use; an exhausted spool is a high-severity evidence-loss
+state, not a reason to block containment. The remote collector deduplicates
+by host ID, boot ID and sequence number.
+
+Coverage is a separate state vector per target and objective (event-time
+namespace changes, denial attempts, canary attribution, egress attempts,
+polling, action reachability, remote delivery). It is calculated from active
+sources, their scope, drops, the last successful probe, and target network/
+cgroup mode. A source failure changes coverage even when no target event is
+seen. The decision engine consumes both the finding and coverage vector:
+rules that require event-time identity are disarmed if identity or source
+health is unknown. Missing coverage generates a finding and can refuse new
+strict launches, but never proves that an existing target escaped.
+
+On an auto-action candidate, the evaluator writes an incident intent with
+the exact target key, rule, evidence IDs, and proposed action. The executor
+re-inspects the container ID, verifies start time and current cgroup before
+touching it, performs the configured action, verifies the result, and journals
+success or uncertainty. A retry reuses the incident ID. This separates a
+policy decision from an OS side effect and prevents name reuse or duplicate
+events from redirecting or repeating an action.
+
+## 8. Implementation and acceptance
+
+Refactor the existing monitor pass so the daemon and `sady run` share snapshot
+checks. Add an event reducer, source health registry, launch registry, process
+identity tracker, collector, and action executor as separate interfaces. The
+daemon's implementation phases are:
+
+1. Registration, reconciliation, all-task polling, coverage report and
+   collector heartbeat. Confirm the launch gap and rootless Podman identity.
+2. Audit/denial ingest and canaries with reliable attribution; observe only.
+3. Tested eBPF or external-sensor adapter, loss accounting, and host network
+   telemetry. Enable rule sequences only with evidence from real traces.
+4. Opt-in freeze and network cut, with action verification and restart tests.
+
+Acceptance tests must show: an observed child task joining a host namespace;
+an attempted but denied `setns`; a successful canary access with reliable
+task attribution; inotify alone *not* auto-acting; a task migrating out of its
+cgroup being reported as potentially uncontained; audit and eBPF drops
+changing coverage; host namespace exceptions for an intentionally shared net
+namespace; Podman name reuse not redirecting an action; daemon/client restart
+reconciliation; collector outage and recovery preserving sequence order; and
+no auto-action for a single `mount`, `unshare`, or denial. Run the tests on
+rootful and rootless Podman hosts where each mechanism is available; report
+unsupported cases as skipped with the capability reason.
+
+### Kernel/API references
+
+- [cgroup v2 freeze, kill and migration semantics](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+- [audit rule fields and syscall filtering](https://man7.org/linux/man-pages/man8/auditctl.8.html)
+- [fanotify permission and privilege limits](https://man7.org/linux/man-pages/man2/fanotify_init.2.html)
+- [cgroup v1 release agent semantics](https://docs.kernel.org/admin-guide/cgroup-v1/cgroups.html)
+- [cgroup v1 freezer behavior](https://docs.kernel.org/admin-guide/cgroup-v1/freezer-subsystem.html)
+- [capabilities in user namespaces](https://man7.org/linux/man-pages/man7/user_namespaces.7.html)

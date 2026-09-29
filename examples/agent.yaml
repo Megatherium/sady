@@ -1,0 +1,62 @@
+# sady runs agent workloads in unprivileged, read-only containers and audits
+# their containment while they run. Every policy field is explicit: a spec
+# that says nothing gets the strict defaults below.
+
+name: sady-agent
+image: docker.io/library/alpine:3.20
+
+# The workload. An agent executes arbitrary code, so it must not start from
+# container-root: a non-zero uid removes the first rung of most escape chains.
+user: "1000:1000"
+command: ["sleep", "infinity"]
+work_dir: /scratch
+
+# The scratch directory the agent is allowed to write to. Every entry here is
+# reported on each verification pass as an approved exception, with its
+# reason, so the writable surface is never implicit.
+writable:
+  - source: /var/sady/scratch
+    target: /scratch
+    reason: agent workspace, persisted between runs
+
+# Read-only host data the agent may consult. Rendered noexec,nosuid,nodev.
+read_only_mounts:
+  - source: /var/sady/fixtures
+    target: /fixtures
+    reason: read-only reference material
+
+resources:
+  cpus: 2
+  memory: 2g
+  pids_limit: 1024
+
+network:
+  # Enforced host-side; recorded here so the intent is auditable.
+  mode: private
+  disallow_host_access: true
+  allowed_egress:
+    - internet
+    - dns
+
+# Policy. Only the fields you write are honoured; everything omitted falls
+# back to the strict default. To turn a default OFF, state it as false, e.g.
+# policy:
+#   selinux: false
+policy:
+  read_only_rootfs: true
+  drop_all_capabilities: true
+  allowed_capabilities:
+    - CAP_CHOWN
+    - CAP_FOWNER
+  no_new_privileges: true
+  selinux: true
+  private_namespaces: true
+  disallow_host_network: true
+  non_root_user: true
+
+monitor:
+  interval: 5s
+  min_severity: info
+  # log, freeze, kill or stop. Only fires at action_severity, and only once.
+  action_on_breach: log
+  action_severity: critical
