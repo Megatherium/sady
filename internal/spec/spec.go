@@ -66,6 +66,18 @@ type Spec struct {
 
 	// Monitor configures the watch loop.
 	Monitor Monitor `yaml:"monitor,omitempty"`
+	// Daemon requires host-side coverage before a managed launch is allowed.
+	Daemon DaemonRequirements `yaml:"daemon,omitempty"`
+}
+
+// DaemonRequirements are workload minimums. The host daemon may add requirements,
+// but a workload cannot remove host policy requirements.
+type DaemonRequirements struct {
+	Required          bool `yaml:"required,omitempty" json:"required,omitempty"`
+	EventTime         bool `yaml:"event_time,omitempty" json:"event_time,omitempty"`
+	CanaryAttribution bool `yaml:"canary_attribution,omitempty" json:"canary_attribution,omitempty"`
+	RemoteDelivery    bool `yaml:"remote_delivery,omitempty" json:"remote_delivery,omitempty"`
+	ContinuousEvents  bool `yaml:"continuous_events,omitempty" json:"continuous_events,omitempty"`
 }
 
 // HostMount is a host path exposed to the container with a stated reason.

@@ -15,6 +15,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sloth/sady/internal/daemon/config"
+	"github.com/sloth/sady/internal/daemon/protocol"
+	"github.com/sloth/sady/internal/daemon/service"
 	"github.com/sloth/sady/internal/engine"
 	"github.com/sloth/sady/internal/engine/podman"
 	"github.com/sloth/sady/internal/finding"
@@ -32,6 +35,11 @@ usage:
   sady print-args -f spec.yaml           show the hardened engine arguments and exit
   sady checks                           list the checks that will be applied
   sady version                          show version and engine info
+  sady daemon    -f daemon.yaml          serve the host control socket
+  sady status    --socket path [--store id]
+  sady reprobe   --socket path           report current source coverage
+  sady reset     --socket path --target key
+  sady unfreeze  --socket path --target key
 
 common flags:
   -f, --file string   spec file (YAML); required unless noted
@@ -80,10 +88,69 @@ func run(args []string) error {
 		return cmdRun(args[1:])
 	case "verify":
 		return cmdVerify(args[1:])
+	case "daemon":
+		return cmdDaemon(args[1:])
+	case "status", "reprobe", "reset", "unfreeze":
+		return cmdControl(args[0], args[1:])
 	default:
 		fmt.Print(usage)
 		return fmt.Errorf("unknown command %q", args[0])
 	}
+}
+
+func cmdDaemon(args []string) error {
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	path := fs.String("f", "", "daemon config (YAML)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *path == "" {
+		return fmt.Errorf("daemon requires -f config.yaml")
+	}
+	c, err := config.Load(*path)
+	if err != nil {
+		return err
+	}
+	l, err := protocol.Listen(c.Socket, c.SocketGID)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	slog.Info("daemon control socket ready", "socket", c.Socket)
+	return protocol.Serve(ctx, l, service.New(c))
+}
+
+func cmdControl(method string, args []string) error {
+	fs := flag.NewFlagSet(method, flag.ContinueOnError)
+	socket := fs.String("socket", "/run/sady/daemon.sock", "daemon control socket")
+	store := fs.String("store", "", "configured Podman store ID")
+	target := fs.String("target", "", "verified target key")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	req := protocol.Request{Method: method, StoreID: *store}
+	if method == "reset" || method == "unfreeze" {
+		if *target == "" {
+			return fmt.Errorf("%s requires --target", method)
+		}
+		req.Payload, _ = json.Marshal(service.TargetRequest{TargetKey: *target})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), protocol.Deadline)
+	defer cancel()
+	resp, err := protocol.Call(ctx, *socket, req)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(resp); err != nil {
+		return err
+	}
+	if resp.Error != nil {
+		return fmt.Errorf("daemon %s: %s", resp.Error.Code, resp.Error.Message)
+	}
+	return nil
 }
 
 func cmdVersion() error {
@@ -205,6 +272,13 @@ func cmdRun(args []string) error {
 	s, err := cf.loadSpec()
 	if err != nil {
 		return err
+	}
+
+	if config.Strict(s.Daemon) {
+		return fmt.Errorf("strict daemon coverage was requested, but this CLI cannot bind a verified target yet")
+	}
+	if !cf.attach {
+		slog.Warn("daemon registration is unavailable; running with local-only polling and action policy")
 	}
 
 	log := cf.newLogger()

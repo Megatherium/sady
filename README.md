@@ -35,6 +35,16 @@ go build -o sady ./cmd/sady
 ./sady checks                           # list the checks that get applied
 ```
 
+The host daemon control socket can be started with `./sady daemon -f
+examples/daemon.yaml` after editing the UID, socket group and Podman store
+endpoint. `./sady status --socket /run/sady/daemon.sock --store user-1000`
+reports current coverage. The daemon is currently a control-plane skeleton:
+binding and host sensors are unavailable, and a workload with `daemon`
+requirements in its spec is refused before launch. Other runs remain local-only
+and report that downgrade.
+The daemon combines its host launch requirements with workload minimums; a
+workload cannot weaken the host requirements.
+
 Exit codes: `0` nothing high or worse, `1` a high finding, `2` a critical
 finding, `3` the monitor itself failed.
 

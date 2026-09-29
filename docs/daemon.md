@@ -295,12 +295,19 @@ task was accounted for, which generally cannot be guaranteed.
   Report the dangerous mount/ownership and fix the container's mount and
   privilege configuration instead.
 
-Example daemon configuration (schema to implement):
+Example daemon configuration (control-plane fields are implemented; source and
+action workers follow in later slices):
 
 ```yaml
 socket: /run/sady/daemon.sock
+socket_gid: 1000              # optional group allowed to connect
 state_dir: /var/lib/sady
 allowed_users: [1000]          # authorize against each user's Podman store
+stores:
+  - id: user-1000
+    owner_uid: 1000
+    kind: rootless
+    socket: /run/user/1000/podman/podman.sock
 launch:
   on_daemon_absent: warn_local  # or refuse
   require_continuous_events: false
@@ -321,11 +328,26 @@ interdict:
   require_confirmed_identity: true
 ```
 
-Per-workload spec additions may require the daemon, event-time coverage,
+Per-workload spec additions can require the daemon, event-time coverage,
 canary attribution, or remote delivery before launch. Such requirements may
 only strengthen the daemon's host policy. The binding response lists each
 requirement and the mechanism that satisfies it; unmet strict requirements
 refuse launch rather than silently falling back to polling.
+
+The initial control-plane slice is available through `sady daemon -f
+examples/daemon.yaml`. The socket uses protocol version 1 with a four-byte
+big-endian length prefix and a 1 MiB JSON message limit. Each connection
+handles one request. `SO_PEERCRED` authorizes registration against the
+operator-configured store owner; `reprobe`, `reset` and `unfreeze` require root.
+Unsupported protocol versions return `incompatible_version` and the supported
+version list. Status and prepare report binding and source gaps explicitly.
+Busy connections receive `server_busy`; shutdown stops accepting new work and
+waits for in-flight requests to finish. Request panics return `internal_error`
+without taking down the daemon.
+The current daemon cannot bind a container or provide sensor coverage; strict
+workloads are refused by `sady run` until the launch handshake is implemented.
+Workloads can express minimums under `daemon` in their spec, for example
+`daemon: {required: true, event_time: true, remote_delivery: true}`.
 
 The daemon should run with only the privileges its enabled probes and actions
 need. A rootful service is a high-value attack surface: validate paths and

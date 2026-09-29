@@ -1,0 +1,28 @@
+# Example host daemon policy. Adjust UID, group and Podman endpoint for this host.
+socket: /run/sady/daemon.sock
+socket_gid: 1000
+state_dir: /var/lib/sady
+allowed_users: [1000]
+stores:
+  - id: user-1000
+    owner_uid: 1000
+    kind: rootless
+    socket: /run/user/1000/podman/podman.sock
+launch:
+  on_daemon_absent: warn_local
+  require_continuous_events: false
+sources:
+  audit_manage: false
+  nft_manage: false
+  prefer: [ebpf, external_sensor, audit, poll]
+canary:
+  enabled: true
+  paths: [/root, /etc, /var/lib]
+collector:
+  url: ""
+  heartbeat: 10s
+  max_spool_bytes: 1073741824
+interdict:
+  action: log
+  auto_rules: [canary.access, boundary.host_namespace]
+  require_confirmed_identity: true
