@@ -13,7 +13,7 @@ func TestStrictRunRefusesBeforePodmanLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := cmdRun([]string{"-f", path, "--podman", "/does/not/exist"})
-	if err == nil || !strings.Contains(err.Error(), "strict daemon coverage") {
+	if err == nil || !strings.Contains(err.Error(), "launch refused") {
 		t.Fatalf("strict run did not refuse: %v", err)
 	}
 }

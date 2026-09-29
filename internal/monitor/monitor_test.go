@@ -19,12 +19,15 @@ import (
 // fakeEngine replays a scripted sequence of container states, so the loop can
 // be tested without a container runtime.
 type fakeEngine struct {
-	states    []engine.State
-	inspectAt int
-	actions   []string
-	removed   bool
-	runErr    error
-	lastArgs  []string
+	states         []engine.State
+	inspectAt      int
+	actions        []string
+	removed        bool
+	runErr         error
+	lastArgs       []string
+	id             string
+	inspectTargets []string
+	actionTargets  []string
 }
 
 func (f *fakeEngine) Name() string { return "fake" }
@@ -37,10 +40,14 @@ func (f *fakeEngine) Run(context.Context, engine.RunRequest) (string, error) {
 	if f.runErr != nil {
 		return "", f.runErr
 	}
-	return "fakeid", nil
+	if f.id != "" {
+		return f.id, nil
+	}
+	return runningState().ID, nil
 }
 
-func (f *fakeEngine) Inspect(context.Context, string) (engine.State, error) {
+func (f *fakeEngine) Inspect(_ context.Context, target string) (engine.State, error) {
+	f.inspectTargets = append(f.inspectTargets, target)
 	if len(f.states) == 0 {
 		return engine.State{}, engine.ErrNotFound
 	}
@@ -55,8 +62,9 @@ func (f *fakeEngine) Inspect(context.Context, string) (engine.State, error) {
 
 func (f *fakeEngine) Logs(context.Context, string) ([]byte, error) { return nil, nil }
 
-func (f *fakeEngine) Action(_ context.Context, _, action string) error {
+func (f *fakeEngine) Action(_ context.Context, target, action string) error {
 	f.actions = append(f.actions, action)
+	f.actionTargets = append(f.actionTargets, target)
 	return nil
 }
 
@@ -80,7 +88,7 @@ func testSpec(t *testing.T) spec.Spec {
 
 func runningState() engine.State {
 	return engine.State{
-		Name: "agent", Status: "running", Running: true, PID: 1000,
+		ID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Name: "agent", Status: "running", Running: true, PID: 1000,
 		User: "1000:1000", ReadOnlyRoot: true, NoNewPrivileges: true,
 		SeccompProfile:  "/usr/share/containers/seccomp.json",
 		EffectiveCaps:   []string{"CAP_CHOWN"},
@@ -172,6 +180,21 @@ func TestContainmentActionFiresOnceAtThreshold(t *testing.T) {
 	if len(e.actions) != 1 || e.actions[0] != "freeze" {
 		t.Errorf("expected exactly one freeze action, got %v", e.actions)
 	}
+	if len(e.actionTargets) != 1 || e.actionTargets[0] != runningState().ID {
+		t.Errorf("action followed name instead of returned ID: %v", e.actionTargets)
+	}
+}
+
+func TestIdentityMismatchPreventsAction(t *testing.T) {
+	s := testSpec(t)
+	s.Monitor.ActionOnBreach = "kill"
+	bad := runningState()
+	bad.Privileged = true
+	e := &fakeEngine{id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", states: []engine.State{bad}}
+	_, err := newMonitor(t, s, e, &bytes.Buffer{}, true).Run(t.Context())
+	if err == nil || len(e.actions) != 0 {
+		t.Fatalf("mismatched inspected ID was accepted: error=%v actions=%v", err, e.actions)
+	}
 }
 
 func TestNoActionBelowThreshold(t *testing.T) {
@@ -203,6 +226,28 @@ func TestAttachDoesNotStartContainer(t *testing.T) {
 	}
 	if res.Passes != 1 {
 		t.Errorf("expected a single pass, got %d", res.Passes)
+	}
+	if res.ContainerID != runningState().ID || len(e.inspectTargets) < 2 || e.inspectTargets[0] != "agent" || e.inspectTargets[1] != runningState().ID {
+		t.Fatalf("attach did not lock onto immutable ID: result=%+v targets=%v", res, e.inspectTargets)
+	}
+}
+
+func TestBoundMonitorKeepsLocalActionUntilDaemonInterdiction(t *testing.T) {
+	s := testSpec(t)
+	s.Monitor.ActionOnBreach = "kill"
+	bad := runningState()
+	bad.Privileged = true
+	e := &fakeEngine{states: []engine.State{bad}}
+	m := newMonitor(t, s, e, &bytes.Buffer{}, true)
+	m.opts.Start = func(context.Context, engine.RunRequest) (StartResult, error) {
+		return StartResult{ID: bad.ID, Bound: true}, nil
+	}
+	result, err := m.Run(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ContainerID != bad.ID || len(e.actions) != 1 || e.actions[0] != "kill" || len(e.actionTargets) != 1 || e.actionTargets[0] != bad.ID || len(e.inspectTargets) != 1 || e.inspectTargets[0] != bad.ID {
+		t.Fatalf("bound monitor skipped local action or used a name: result=%+v actions=%v targets=%v inspect=%v", result, e.actions, e.actionTargets, e.inspectTargets)
 	}
 }
 

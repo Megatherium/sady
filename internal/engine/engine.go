@@ -46,6 +46,9 @@ type State struct {
 	CgroupPath string
 	// Runtime is the OCI runtime name, e.g. oci, crun, kata.
 	Runtime string
+	// Labels and CreateCommand are engine-recorded launch evidence.
+	Labels        map[string]string
+	CreateCommand []string
 
 	// Root user identity.
 	User         string
@@ -167,8 +170,26 @@ type RunRequest struct {
 	// Args are the pre-rendered engine arguments, so engines that need
 	// bespoke rendering can override the hardened defaults.
 	Args []string
+	// Labels are added as engine flags before the image, after prepare.
+	Labels map[string]string
 	// AttachStdout/Stderr stream the workload output to the caller's io.
 	Stdout, Stderr interface{ Write([]byte) (int, error) }
+}
+
+// Event is a Podman lifecycle notification. It is a hint to reconcile by ID,
+// not proof that a target is still in the state described by the event.
+type Event struct {
+	ContainerID string
+	Action      string
+	At          time.Time
+}
+
+// Inventory is the narrow extension used by the daemon's target registry.
+// All methods operate in one operator-configured Podman store.
+type Inventory interface {
+	InspectID(context.Context, string) (State, error)
+	ListManaged(context.Context) ([]State, error)
+	Events(context.Context, time.Time, func(Event) error) error
 }
 
 // Engine starts, observes and stops sandboxed workloads.

@@ -3,7 +3,9 @@ package podman
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/sloth/sady/internal/engine"
 	"github.com/sloth/sady/internal/spec"
@@ -163,5 +165,82 @@ func TestActionRejectsUnknownAction(t *testing.T) {
 	e := New(Options{Binary: "true"})
 	if err := e.Action(t.Context(), "agent", "nuke"); err == nil {
 		t.Error("expected an unsupported action to be refused")
+	}
+}
+
+func TestLaunchUsesLabelsAndNeverReplacesName(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "podman")
+	argsPath := filepath.Join(dir, "args")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsPath + "\nprintf '" + strings.Repeat("a", 64) + "\\n'\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e := New(Options{Binary: fake})
+	_, err := e.Run(t.Context(), engine.RunRequest{Args: []string{"--name=agent", "alpine"}, Labels: map[string]string{"sady.launch_id": "launch"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	want := []string{"run", "--detach", "--label=sady.launch_id=launch", "--name=agent", "alpine"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("run argv: got %q want %q", got, want)
+	}
+	if !CreateCommandMatches(append([]string{"/usr/bin/podman"}, got...), []string{"--name=agent", "alpine"}, map[string]string{"sady.launch_id": "launch"}) {
+		t.Fatal("recorded exact command rejected")
+	}
+	if CreateCommandMatches(append([]string{"podman"}, got...), []string{"--name=agent", "alpine", "--privileged"}, map[string]string{"sady.launch_id": "launch"}) {
+		t.Fatal("tampered command accepted")
+	}
+}
+
+func TestConfiguredStoreInventoryAndEvents(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "podman")
+	fixture := filepath.Join(dir, "inspect.json")
+	withLabel := strings.Replace(inspectFixture, `"User": "1000:1000"`, `"Labels": {"sady.managed": "true"}, "User": "1000:1000"`, 1)
+	if err := os.WriteFile(fixture, []byte(withLabel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id := "0376e97f0891e03d8dc6b4d1be9e2d88f17c73d9ab7eee9e66303c278f93c86d"
+	script := "#!/bin/sh\nif [ \"$1\" != '--remote' ] || [ \"$2\" != '--url=unix:///run/operator/podman.sock' ]; then exit 19; fi\nshift 2\ncase \"$1\" in\n ps) printf '[{\"Id\":\"" + id + "\"}]\\n' ;;\n inspect) cat " + fixture + " ;;\n events) printf '{\"ID\":\"" + id + "\",\"Status\":\"start\",\"timeNano\":1780000000000000000}\\n' ;;\n *) exit 20 ;;\nesac\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e := New(Options{Binary: fake, RemoteSocket: "/run/operator/podman.sock"})
+	states, err := e.ListManaged(t.Context())
+	if err != nil || len(states) != 1 || states[0].ID != id {
+		t.Fatalf("inventory: %+v %v", states, err)
+	}
+	if _, err := e.InspectID(t.Context(), strings.Repeat("a", 64)); err == nil {
+		t.Fatal("wrong full ID accepted")
+	}
+	if _, err := e.InspectID(t.Context(), id[:12]); err == nil {
+		t.Fatal("short ID accepted")
+	}
+	var events []engine.Event
+	if err := e.Events(t.Context(), time.Time{}, func(event engine.Event) error { events = append(events, event); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].ContainerID != id || events[0].Action != "start" || events[0].At.UnixNano() != 1780000000000000000 {
+		t.Fatalf("events: %+v", events)
+	}
+}
+
+func TestManagedListToleratesRemovalBetweenListAndInspect(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "podman")
+	id := strings.Repeat("a", 64)
+	script := "#!/bin/sh\ncase \"$1\" in\n ps) printf '[{\"Id\":\"" + id + "\"}]\\n' ;;\n inspect) echo 'no such container' >&2; exit 125 ;;\n esac\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	states, err := New(Options{Binary: fake}).ListManaged(t.Context())
+	if err != nil || len(states) != 0 {
+		t.Fatalf("removal race: %+v %v", states, err)
 	}
 }

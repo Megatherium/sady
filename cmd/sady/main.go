@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sloth/sady/internal/daemon/client"
 	"github.com/sloth/sady/internal/daemon/config"
 	"github.com/sloth/sady/internal/daemon/protocol"
 	"github.com/sloth/sady/internal/daemon/service"
@@ -54,6 +55,9 @@ run flags:
   --remove            remove the container when supervision ends
   --stdout path       stream workload stdout to a file instead of discarding
   --stderr path       stream workload stderr to a file instead of discarding
+  --daemon-socket path  host daemon control socket (default /run/sady/daemon.sock)
+  --store id            configured Podman store ID; optional with one owned store
+  --on-daemon-absent     warn_local (default) or refuse
 
 exit codes:
   0  no high-or-worse finding
@@ -117,8 +121,14 @@ func cmdDaemon(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	svc := service.New(c)
+	done := make(chan struct{})
+	go func() { svc.Run(ctx); close(done) }()
 	slog.Info("daemon control socket ready", "socket", c.Socket)
-	return protocol.Serve(ctx, l, service.New(c))
+	err = protocol.Serve(ctx, l, svc)
+	stop()
+	<-done
+	return err
 }
 
 func cmdControl(method string, args []string) error {
@@ -176,17 +186,20 @@ func cmdChecks() error {
 
 // commonFlags are the flags every spec-driven subcommand accepts.
 type commonFlags struct {
-	file        string
-	minSeverity string
-	format      string
-	noSummary   bool
-	once        bool
-	attach      bool
-	remove      bool
-	stdoutPath  string
-	stderrPath  string
-	podmanPath  string
-	engineArgs  string
+	file           string
+	minSeverity    string
+	format         string
+	noSummary      bool
+	once           bool
+	attach         bool
+	remove         bool
+	stdoutPath     string
+	stderrPath     string
+	podmanPath     string
+	engineArgs     string
+	daemonSocket   string
+	storeID        string
+	onDaemonAbsent string
 }
 
 func (c *commonFlags) bind(fs *flag.FlagSet, withRunFlags bool) {
@@ -203,6 +216,9 @@ func (c *commonFlags) bind(fs *flag.FlagSet, withRunFlags bool) {
 		fs.BoolVar(&c.remove, "remove", false, "remove the container when supervision ends")
 		fs.StringVar(&c.stdoutPath, "stdout", "", "stream workload stdout to this file")
 		fs.StringVar(&c.stderrPath, "stderr", "", "stream workload stderr to this file")
+		fs.StringVar(&c.daemonSocket, "daemon-socket", "/run/sady/daemon.sock", "daemon control socket")
+		fs.StringVar(&c.storeID, "store", "", "configured Podman store ID")
+		fs.StringVar(&c.onDaemonAbsent, "on-daemon-absent", "warn_local", "warn_local or refuse")
 	}
 }
 
@@ -274,11 +290,8 @@ func cmdRun(args []string) error {
 		return err
 	}
 
-	if config.Strict(s.Daemon) {
-		return fmt.Errorf("strict daemon coverage was requested, but this CLI cannot bind a verified target yet")
-	}
-	if !cf.attach {
-		slog.Warn("daemon registration is unavailable; running with local-only polling and action policy")
+	if cf.attach && config.Strict(s.Daemon) {
+		return fmt.Errorf("strict daemon coverage requires a new managed launch; --attach cannot bind one")
 	}
 
 	log := cf.newLogger()
@@ -296,9 +309,21 @@ func cmdRun(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	eng := cf.newEngine()
+	var start func(context.Context, engine.RunRequest) (monitor.StartResult, error)
+	if !cf.attach {
+		start = func(ctx context.Context, req engine.RunRequest) (monitor.StartResult, error) {
+			invocation := service.Invocation{Binary: cf.podmanPath}
+			if cf.engineArgs != "" {
+				invocation.ExtraArgs = strings.Split(cf.engineArgs, ",")
+			}
+			started, err := client.Start(ctx, eng, req, client.Options{Socket: cf.daemonSocket, StoreID: cf.storeID, OnDaemonAbsent: cf.onDaemonAbsent, Invocation: invocation, Logger: log})
+			return monitor.StartResult{ID: started.ID, Bound: started.Bound}, err
+		}
+	}
 	m := monitor.New(monitor.Options{
 		Spec:     s,
-		Engine:   cf.newEngine(),
+		Engine:   eng,
 		Verifier: verify.New(),
 		Reporter: rep,
 		Logger:   log,
@@ -306,6 +331,7 @@ func cmdRun(args []string) error {
 		Stderr:   streamFile(cf.stderrPath),
 		Once:     cf.once,
 		NoRun:    cf.attach,
+		Start:    start,
 		OnPass:   func(r finding.Report) { writeFormatted(cf.format, os.Stdout, r) },
 	})
 	res, err := m.Run(ctx)
@@ -313,7 +339,7 @@ func cmdRun(args []string) error {
 		return err
 	}
 	if cf.remove {
-		if err := cf.newEngine().Remove(context.Background(), s.Name); err != nil {
+		if err := eng.Remove(context.Background(), res.ContainerID); err != nil {
 			log.Warn("could not remove container", "error", err)
 		}
 	}

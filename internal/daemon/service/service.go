@@ -3,24 +3,38 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"os"
 	"slices"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/sloth/sady/internal/daemon/config"
 	"github.com/sloth/sady/internal/daemon/protocol"
+	"github.com/sloth/sady/internal/engine"
+	"github.com/sloth/sady/internal/engine/podman"
 	"github.com/sloth/sady/internal/harden"
 	"github.com/sloth/sady/internal/spec"
 )
 
 const RendererVersion = "sady/harden-v1"
 const maxPrepared = 4096
+const defaultPrepareTTL = 5 * time.Minute
+const reconcileInterval = 5 * time.Second
+const (
+	LabelLaunchID     = "sady.launch_id"
+	LabelPolicyDigest = "sady.policy_digest"
+	LabelArgsDigest   = "sady.argv_digest"
+	LabelRenderer     = "sady.renderer"
+)
 
 type Invocation struct {
 	Binary                 string   `json:"binary"`
@@ -55,50 +69,122 @@ type Requirement struct {
 
 type PrepareResult struct {
 	LaunchID              string                  `json:"launch_id,omitempty"`
+	StoreID               string                  `json:"store_id,omitempty"`
 	ExpiresAt             time.Time               `json:"expires_at,omitempty"`
 	PolicyDigest          string                  `json:"policy_digest,omitempty"`
-	Disposition           string                  `json:"disposition"` // refused or local_only
+	ArgsDigest            string                  `json:"args_digest,omitempty"`
+	Disposition           string                  `json:"disposition"` // refused, local_only, prepared
 	EffectiveRequirements spec.DaemonRequirements `json:"effective_requirements"`
 	Requirements          []Requirement           `json:"requirements"`
 	Missing               []string                `json:"missing"`
 }
 
+func LaunchLabels(p PrepareResult) map[string]string {
+	return map[string]string{LabelLaunchID: p.LaunchID, LabelPolicyDigest: p.PolicyDigest, LabelArgsDigest: p.ArgsDigest, LabelRenderer: RendererVersion}
+}
+
+type TargetKey struct {
+	BootID      string    `json:"boot_id"`
+	StoreID     string    `json:"store_id"`
+	ContainerID string    `json:"container_id"`
+	LaunchID    string    `json:"launch_id"`
+	StartedAt   time.Time `json:"started_at"`
+}
+
+type BoundTarget struct {
+	Key            TargetKey     `json:"key"`
+	Name           string        `json:"name"`
+	InitPID        int           `json:"init_pid"`
+	CgroupPath     string        `json:"cgroup_path"`
+	BoundAt        time.Time     `json:"bound_at"`
+	StartToBindGap time.Duration `json:"start_to_bind_gap"`
+	Phase          string        `json:"phase"`
+	Reason         string        `json:"reason,omitempty"`
+}
+
 type Status struct {
-	StoreID  string        `json:"store_id,omitempty"`
-	Binding  string        `json:"binding"`
-	Coverage []Requirement `json:"coverage"`
+	StoreID  string           `json:"store_id,omitempty"`
+	Binding  string           `json:"binding"`
+	Coverage []Requirement    `json:"coverage"`
+	Targets  []BoundTarget    `json:"targets,omitempty"`
+	Unbound  []BindingFailure `json:"unbound,omitempty"`
+}
+
+type BindingFailure struct {
+	StoreID     string    `json:"store_id"`
+	LaunchID    string    `json:"launch_id"`
+	ContainerID string    `json:"container_id"`
+	Code        string    `json:"code"`
+	Reason      string    `json:"reason"`
+	At          time.Time `json:"at"`
 }
 
 type prepared struct {
-	owner   uint32
-	store   string
-	expires time.Time
+	owner        uint32
+	store        string
+	expires      time.Time
+	preparedAt   time.Time
+	spec         spec.Spec
+	args         []string
+	policyDigest string
+	argsDigest   string
+	bindReady    bool
 }
 
 type Service struct {
-	Config   config.Config
-	mu       sync.Mutex
-	prepared map[string]prepared
+	Config             config.Config
+	mu                 sync.Mutex
+	prepared           map[string]prepared
+	targets            map[string]BoundTarget
+	failures           []BindingFailure
+	inventories        map[string]engine.Inventory
+	reconcileLocks     map[string]*sync.Mutex
+	pendingRemovals    map[string]map[string]struct{}
+	lastEventReconcile map[string]time.Time
+	bootID             string
+	prepareTTL         time.Duration
 }
 
-func New(c config.Config) *Service { return &Service{Config: c, prepared: make(map[string]prepared)} }
+func New(c config.Config) *Service {
+	inventories := make(map[string]engine.Inventory, len(c.Stores))
+	for _, store := range c.Stores {
+		inventories[store.ID] = podman.New(podman.Options{RemoteSocket: store.Socket})
+	}
+	return NewWithInventories(c, inventories)
+}
 
-func (s *Service) Handle(_ context.Context, peer protocol.Peer, req protocol.Request) protocol.Response {
+// NewWithInventories is used by tests and by services with a custom store adapter.
+func NewWithInventories(c config.Config, inventories map[string]engine.Inventory) *Service {
+	bootID, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	locks := make(map[string]*sync.Mutex, len(c.Stores))
+	for _, store := range c.Stores {
+		locks[store.ID] = &sync.Mutex{}
+	}
+	return &Service{Config: c, prepared: make(map[string]prepared), targets: make(map[string]BoundTarget), inventories: inventories, reconcileLocks: locks, pendingRemovals: make(map[string]map[string]struct{}), lastEventReconcile: make(map[string]time.Time), bootID: string(bytes.TrimSpace(bootID)), prepareTTL: defaultPrepareTTL}
+}
+
+func (s *Service) Handle(ctx context.Context, peer protocol.Peer, req protocol.Request) protocol.Response {
 	if !s.Config.Allows(peer.UID) && peer.UID != 0 {
 		return protocol.Failure("unauthorized", "peer UID is not allowed")
 	}
 	switch req.Method {
 	case "prepare", "bind":
-		if err := s.authorizeStore(peer, req.StoreID); err != nil {
+		store, err := s.resolveStore(peer, req.StoreID)
+		if err != nil {
 			return protocol.Failure("unauthorized", err.Error())
 		}
+		req.StoreID = store.ID
 		if req.Method == "prepare" {
-			return s.prepare(peer, req)
+			return s.prepare(ctx, peer, req)
 		}
-		return s.bind(peer, req)
+		return s.bind(ctx, peer, req)
 	case "status":
 		if req.StoreID == "" && peer.UID != 0 {
-			return protocol.Failure("unauthorized", "non-root status requires a store")
+			store, err := s.resolveStore(peer, "")
+			if err != nil {
+				return protocol.Failure("unauthorized", err.Error())
+			}
+			req.StoreID = store.ID
 		}
 		if req.StoreID != "" {
 			if err := s.authorizeStatus(peer, req.StoreID); err != nil {
@@ -108,7 +194,7 @@ func (s *Service) Handle(_ context.Context, peer protocol.Peer, req protocol.Req
 		if len(req.Payload) != 0 {
 			return protocol.Failure("malformed_request", "status takes no payload")
 		}
-		return protocol.Response{Version: protocol.Version, Data: Status{StoreID: req.StoreID, Binding: "unavailable: Podman identity binding is not implemented", Coverage: s.coverage()}}
+		return protocol.Response{Version: protocol.Version, Data: s.status(req.StoreID, peer.UID)}
 	case "reprobe", "reset", "unfreeze":
 		if peer.UID != 0 {
 			return protocol.Failure("unauthorized", "operator method requires root")
@@ -117,7 +203,7 @@ func (s *Service) Handle(_ context.Context, peer protocol.Peer, req protocol.Req
 			if len(req.Payload) != 0 {
 				return protocol.Failure("malformed_request", "reprobe takes no payload")
 			}
-			return protocol.Response{Version: protocol.Version, Data: Status{Binding: "unavailable: Podman identity binding is not implemented", Coverage: s.coverage()}}
+			return protocol.Response{Version: protocol.Version, Data: s.status("", peer.UID)}
 		}
 		var target TargetRequest
 		if err := protocol.DecodeStrict(req.Payload, &target); err != nil || target.TargetKey == "" {
@@ -129,15 +215,31 @@ func (s *Service) Handle(_ context.Context, peer protocol.Peer, req protocol.Req
 	}
 }
 
-func (s *Service) authorizeStore(peer protocol.Peer, id string) error {
+func (s *Service) resolveStore(peer protocol.Peer, id string) (config.Store, error) {
+	if id == "" {
+		var match config.Store
+		for _, store := range s.Config.Stores {
+			if store.OwnerUID != peer.UID {
+				continue
+			}
+			if match.ID != "" {
+				return config.Store{}, fmt.Errorf("multiple stores belong to peer UID %d; specify store_id", peer.UID)
+			}
+			match = store
+		}
+		if match.ID == "" {
+			return config.Store{}, fmt.Errorf("no Podman store belongs to peer UID %d", peer.UID)
+		}
+		return match, nil
+	}
 	store, ok := s.Config.Store(id)
 	if !ok {
-		return fmt.Errorf("unknown Podman store %q", id)
+		return config.Store{}, fmt.Errorf("unknown Podman store %q", id)
 	}
 	if store.OwnerUID != peer.UID {
-		return fmt.Errorf("peer UID %d does not own Podman store %q", peer.UID, id)
+		return config.Store{}, fmt.Errorf("peer UID %d does not own Podman store %q", peer.UID, id)
 	}
-	return nil
+	return store, nil
 }
 
 func (s *Service) authorizeStatus(peer protocol.Peer, id string) error {
@@ -151,7 +253,7 @@ func (s *Service) authorizeStatus(peer protocol.Peer, id string) error {
 	return nil
 }
 
-func (s *Service) prepare(peer protocol.Peer, req protocol.Request) protocol.Response {
+func (s *Service) prepare(ctx context.Context, peer protocol.Peer, req protocol.Request) protocol.Response {
 	var body PrepareRequest
 	if err := protocol.DecodeStrict(req.Payload, &body); err != nil {
 		return protocol.Failure("malformed_request", err.Error())
@@ -173,26 +275,51 @@ func (s *Service) prepare(peer protocol.Peer, req protocol.Request) protocol.Res
 	if !slices.Equal(expected, body.RenderedArgs) {
 		return protocol.Failure("render_mismatch", "rendered arguments do not match the submitted spec")
 	}
+	inventory := s.inventories[req.StoreID]
+	bindingReady := false
+	bindingReason := "configured Podman store is unavailable"
+	if inventory != nil {
+		states, err := inventory.ListManaged(ctx)
+		if err == nil {
+			bindingReady = true
+			bindingReason = ""
+			for _, st := range states {
+				if st.Name == completed.Name && st.Running {
+					return protocol.Failure("name_in_use", "a running managed container already uses this name; explicit finalization is required")
+				}
+			}
+		} else {
+			bindingReason = "configured Podman store inspection failed: " + err.Error()
+		}
+	}
 	requirements := s.Config.EffectiveRequirements(completed.Daemon)
-	checks, missing := evaluate(requirements)
-	result := PrepareResult{EffectiveRequirements: requirements, Requirements: checks, Missing: missing, Disposition: "local_only"}
+	checks, missing := evaluate(requirements, bindingReady, bindingReason)
+	result := PrepareResult{StoreID: req.StoreID, EffectiveRequirements: requirements, Requirements: checks, Missing: missing, Disposition: "local_only"}
 	if config.Strict(requirements) && len(missing) != 0 {
 		result.Disposition = "refused"
 		return protocol.Response{Version: protocol.Version, Error: &protocol.Error{Code: "coverage_unavailable", Message: "strict launch requirements are unmet"}, Data: result}
 	}
-	// The skeleton cannot bind a container yet. Every accepted launch is visibly local-only.
+	if bindingReady {
+		result.Disposition = "prepared"
+	}
 	idBytes := make([]byte, 16)
 	if _, err := rand.Read(idBytes); err != nil {
 		return protocol.Failure("internal_error", "cannot allocate launch ID")
 	}
-	raw, _ := json.Marshal(struct {
+	raw, err := json.Marshal(struct {
 		Spec spec.Spec
 		Args []string
 	}{completed, expected})
+	if err != nil {
+		return protocol.Failure("internal_error", "cannot digest launch policy")
+	}
 	digest := sha256.Sum256(raw)
+	argsRaw, _ := json.Marshal(expected)
+	argsDigest := sha256.Sum256(argsRaw)
 	result.LaunchID = hex.EncodeToString(idBytes)
 	result.PolicyDigest = hex.EncodeToString(digest[:])
-	result.ExpiresAt = time.Now().Add(time.Minute)
+	result.ArgsDigest = hex.EncodeToString(argsDigest[:])
+	result.ExpiresAt = time.Now().Add(s.prepareTTL)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, p := range s.prepared {
@@ -203,11 +330,13 @@ func (s *Service) prepare(peer protocol.Peer, req protocol.Request) protocol.Res
 	if len(s.prepared) >= maxPrepared {
 		return protocol.Failure("capacity_exceeded", "too many pending launches")
 	}
-	s.prepared[result.LaunchID] = prepared{owner: peer.UID, store: req.StoreID, expires: result.ExpiresAt}
+	s.prepared[result.LaunchID] = prepared{owner: peer.UID, store: req.StoreID, expires: result.ExpiresAt, preparedAt: time.Now(), spec: completed, args: expected, policyDigest: result.PolicyDigest, argsDigest: result.ArgsDigest, bindReady: bindingReady}
+	launchID := result.LaunchID
+	time.AfterFunc(time.Until(result.ExpiresAt), func() { s.mu.Lock(); delete(s.prepared, launchID); s.mu.Unlock() })
 	return protocol.Response{Version: protocol.Version, Data: result}
 }
 
-func (s *Service) bind(peer protocol.Peer, req protocol.Request) protocol.Response {
+func (s *Service) bind(ctx context.Context, peer protocol.Peer, req protocol.Request) protocol.Response {
 	var body BindRequest
 	if err := protocol.DecodeStrict(req.Payload, &body); err != nil {
 		return protocol.Failure("malformed_request", err.Error())
@@ -220,11 +349,68 @@ func (s *Service) bind(peer protocol.Peer, req protocol.Request) protocol.Respon
 	}
 	s.mu.Lock()
 	p, ok := s.prepared[body.LaunchID]
+	if ok && p.owner == peer.UID && p.store == req.StoreID {
+		delete(s.prepared, body.LaunchID)
+	}
 	s.mu.Unlock()
 	if !ok || p.owner != peer.UID || p.store != req.StoreID || time.Now().After(p.expires) {
 		return protocol.Failure("unknown_launch", "launch is absent, expired, or belongs to another peer/store")
 	}
-	return protocol.Failure("binding_unavailable", "Podman identity inspection is not implemented; containment remains disarmed")
+	inventory := s.inventories[req.StoreID]
+	if inventory == nil || !p.bindReady {
+		return s.rejectBind(req.StoreID, body, "binding_unavailable", "configured Podman store is unavailable")
+	}
+	st, err := inventory.InspectID(ctx, body.ContainerID)
+	if err != nil {
+		return s.rejectBind(req.StoreID, body, "inspect_failed", fmt.Sprintf("cannot inspect exact container ID in configured store: %v", err))
+	}
+	if st.ID != body.ContainerID || !podman.FullID(st.ID) {
+		return s.rejectBind(req.StoreID, body, "identity_mismatch", "Podman did not return the requested full container ID")
+	}
+	if st.Name != p.spec.Name {
+		return s.rejectBind(req.StoreID, body, "name_reused", "inspected container name differs from prepared name")
+	}
+	if st.Created.IsZero() || st.Created.Before(p.preparedAt) {
+		return s.rejectBind(req.StoreID, body, "name_reused", "container predates this prepare request")
+	}
+	if !st.Running || st.PID <= 0 || st.StartedAt.IsZero() || st.CgroupPath == "" {
+		return s.rejectBind(req.StoreID, body, "identity_incomplete", "running state, init PID, start time or cgroup is unavailable")
+	}
+	labels := LaunchLabels(PrepareResult{LaunchID: body.LaunchID, PolicyDigest: p.policyDigest, ArgsDigest: p.argsDigest})
+	if st.Labels["sady.managed"] != "true" {
+		return s.rejectBind(req.StoreID, body, "label_mismatch", "managed label is missing")
+	}
+	for key, value := range labels {
+		if st.Labels[key] != value {
+			return s.rejectBind(req.StoreID, body, "label_mismatch", fmt.Sprintf("launch label %s differs from prepared value", key))
+		}
+	}
+	if !podman.CreateCommandMatches(st.CreateCommand, p.args, labels) {
+		return s.rejectBind(req.StoreID, body, "argv_mismatch", "Podman recorded launch arguments differ from prepared arguments")
+	}
+	if s.bootID == "" {
+		return s.rejectBind(req.StoreID, body, "identity_incomplete", "host boot ID is unavailable")
+	}
+	now := time.Now()
+	gap := now.Sub(st.StartedAt)
+	if gap < 0 {
+		return s.rejectBind(req.StoreID, body, "identity_incomplete", "container start time is in the future")
+	}
+	target := BoundTarget{Key: TargetKey{BootID: s.bootID, StoreID: req.StoreID, ContainerID: st.ID, LaunchID: body.LaunchID, StartedAt: st.StartedAt}, Name: st.Name, InitPID: st.PID, CgroupPath: st.CgroupPath, BoundAt: now, StartToBindGap: gap, Phase: "monitoring"}
+	s.mu.Lock()
+	s.targets[req.StoreID+":"+st.ID] = target
+	s.mu.Unlock()
+	return protocol.Response{Version: protocol.Version, Data: target}
+}
+
+func (s *Service) rejectBind(storeID string, req BindRequest, code, reason string) protocol.Response {
+	s.mu.Lock()
+	s.failures = append(s.failures, BindingFailure{StoreID: storeID, LaunchID: req.LaunchID, ContainerID: req.ContainerID, Code: code, Reason: reason, At: time.Now()})
+	if len(s.failures) > 1024 {
+		s.failures = append([]BindingFailure(nil), s.failures[len(s.failures)-1024:]...)
+	}
+	s.mu.Unlock()
+	return protocol.Failure(code, reason)
 }
 
 func hexID(id string, size int) bool {
@@ -242,20 +428,198 @@ func hexID(id string, size int) bool {
 }
 
 func (s *Service) coverage() []Requirement {
-	checks, _ := evaluate(spec.DaemonRequirements{Required: true, EventTime: true, CanaryAttribution: true, RemoteDelivery: true, ContinuousEvents: true})
+	checks, _ := evaluate(spec.DaemonRequirements{Required: true, EventTime: true, CanaryAttribution: true, RemoteDelivery: true, ContinuousEvents: true}, false, "binding is evaluated per configured store")
 	return checks
 }
 
-func evaluate(r spec.DaemonRequirements) ([]Requirement, []string) {
+func (s *Service) status(storeID string, uid uint32) Status {
+	result := Status{StoreID: storeID, Binding: "no active bound target", Coverage: s.coverage()}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, target := range s.targets {
+		if storeID != "" && target.Key.StoreID != storeID {
+			continue
+		}
+		store, ok := s.Config.Store(target.Key.StoreID)
+		if !ok || (uid != 0 && store.OwnerUID != uid) {
+			continue
+		}
+		result.Targets = append(result.Targets, target)
+		if target.Phase == "monitoring" {
+			result.Binding = "active"
+			result.Coverage[0].Met = true
+			result.Coverage[0].Reason = ""
+		}
+	}
+	for _, failure := range s.failures {
+		if storeID != "" && failure.StoreID != storeID {
+			continue
+		}
+		store, ok := s.Config.Store(failure.StoreID)
+		if !ok || (uid != 0 && store.OwnerUID != uid) {
+			continue
+		}
+		result.Unbound = append(result.Unbound, failure)
+	}
+	sort.Slice(result.Targets, func(i, j int) bool { return result.Targets[i].Key.ContainerID < result.Targets[j].Key.ContainerID })
+	return result
+}
+
+// ReconcileStore checks every bound full ID independently of the launch client.
+func (s *Service) ReconcileStore(ctx context.Context, storeID string) error {
+	inventory := s.inventories[storeID]
+	lock := s.reconcileLocks[storeID]
+	if inventory == nil || lock == nil {
+		return fmt.Errorf("store %s has no inventory", storeID)
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	states, err := inventory.ListManaged(ctx)
+	if err != nil {
+		s.mu.Lock()
+		for key, target := range s.targets {
+			if target.Key.StoreID == storeID {
+				target.Phase = "uncertain"
+				target.Reason = "store unavailable: " + err.Error()
+				s.targets[key] = target
+			}
+		}
+		s.mu.Unlock()
+		return err
+	}
+	byID := make(map[string]engine.State, len(states))
+	byName := make(map[string]string, len(states))
+	for _, st := range states {
+		byID[st.ID] = st
+		byName[st.Name] = st.ID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removals := s.pendingRemovals[storeID]
+	delete(s.pendingRemovals, storeID)
+	for key, target := range s.targets {
+		if target.Key.StoreID != storeID {
+			continue
+		}
+		st, found := byID[target.Key.ContainerID]
+		switch {
+		case target.Phase == "finalized" && !found:
+			// A Podman remove event confirmed that this exact ID was removed.
+		case target.Phase == "finalized" && found:
+			target.Phase, target.Reason = "uncertain", "remove event disagrees with current Podman inspection"
+		case !found && byName[target.Name] != "":
+			target.Phase, target.Reason = "uncertain", "name reused by a different container ID"
+		case !found && hasRemoval(removals, target.Key.ContainerID):
+			target.Phase, target.Reason = "finalized", "Podman reported removal of exact bound ID"
+		case !found:
+			target.Phase, target.Reason = "uncertain", "bound container ID is absent from managed store list"
+		case !st.Running:
+			target.Phase, target.Reason = "stopped", ""
+		case !st.StartedAt.Equal(target.Key.StartedAt) || st.PID != target.InitPID || st.CgroupPath != target.CgroupPath || st.Labels[LabelLaunchID] != target.Key.LaunchID:
+			target.Phase, target.Reason = "uncertain", "bound identity changed during reconciliation"
+		default:
+			target.Phase, target.Reason = "monitoring", ""
+		}
+		s.targets[key] = target
+	}
+	return nil
+}
+
+func hasRemoval(removals map[string]struct{}, id string) bool {
+	_, ok := removals[id]
+	return ok
+}
+
+func (s *Service) observeEvent(ctx context.Context, storeID string, event engine.Event) error {
+	if event.Action != "remove" {
+		return nil
+	}
+	s.mu.Lock()
+	key := storeID + ":" + event.ContainerID
+	target, ok := s.targets[key]
+	if !ok || target.Phase == "finalized" {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.pendingRemovals[storeID] == nil {
+		s.pendingRemovals[storeID] = make(map[string]struct{})
+	}
+	s.pendingRemovals[storeID][event.ContainerID] = struct{}{}
+	// Only exact bound-ID removals may schedule a scan. A burst can cause at
+	// most one event-driven full store scan per interval; the ticker drains
+	// any removals left pending by the throttle.
+	now := time.Now()
+	reconcile := now.Sub(s.lastEventReconcile[storeID]) >= reconcileInterval
+	if reconcile {
+		s.lastEventReconcile[storeID] = now
+	}
+	s.mu.Unlock()
+	if reconcile {
+		return s.ReconcileStore(ctx, storeID)
+	}
+	return nil
+}
+
+// Run keeps bound targets under independent reconciliation after client exit.
+func (s *Service) Run(ctx context.Context) {
+	var workers sync.WaitGroup
+	for _, store := range s.Config.Stores {
+		storeID := store.ID
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for ctx.Err() == nil {
+				inventory := s.inventories[storeID]
+				if inventory == nil {
+					return
+				}
+				err := inventory.Events(ctx, time.Now().Add(-time.Minute), func(event engine.Event) error { return s.observeEvent(ctx, storeID, event) })
+				if ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					slog.Warn("Podman events unavailable", "store", storeID, "error", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
+			}
+		}()
+	}
+	for _, store := range s.Config.Stores {
+		if err := s.ReconcileStore(ctx, store.ID); err != nil {
+			slog.Warn("Podman reconciliation unavailable", "store", store.ID, "error", err)
+		}
+	}
+	ticker := time.NewTicker(reconcileInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			workers.Wait()
+			return
+		case <-ticker.C:
+			for _, store := range s.Config.Stores {
+				if err := s.ReconcileStore(ctx, store.ID); err != nil {
+					slog.Warn("Podman reconciliation unavailable", "store", store.ID, "error", err)
+				}
+			}
+		}
+	}
+}
+
+func evaluate(r spec.DaemonRequirements, bindingReady bool, bindingReason string) ([]Requirement, []string) {
 	checks := []Requirement{
-		{Name: "daemon_binding", Met: false, Reason: "Podman identity binding is not implemented"},
+		{Name: "daemon_binding", Met: bindingReady, Mechanism: "configured Podman store inspection", Reason: bindingReason},
 		{Name: "event_time", Met: false, Reason: "no host event source is active"},
 		{Name: "canary_attribution", Met: false, Reason: "no attributable canary source is active"},
 		{Name: "remote_delivery", Met: false, Reason: "no acknowledged collector is active"},
 		{Name: "continuous_events", Met: false, Reason: "no pre-execution hook or continuous event source is active"},
 	}
 	var missing []string
-	if r.Required {
+	if r.Required && !bindingReady {
 		missing = append(missing, "daemon_binding")
 	}
 	if r.EventTime {

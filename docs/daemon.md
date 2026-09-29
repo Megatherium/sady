@@ -334,7 +334,7 @@ only strengthen the daemon's host policy. The binding response lists each
 requirement and the mechanism that satisfies it; unmet strict requirements
 refuse launch rather than silently falling back to polling.
 
-The initial control-plane slice is available through `sady daemon -f
+The daemon control plane is available through `sady daemon -f
 examples/daemon.yaml`. The socket uses protocol version 1 with a four-byte
 big-endian length prefix and a 1 MiB JSON message limit. Each connection
 handles one request. `SO_PEERCRED` authorizes registration against the
@@ -344,8 +344,39 @@ version list. Status and prepare report binding and source gaps explicitly.
 Busy connections receive `server_busy`; shutdown stops accepting new work and
 waits for in-flight requests to finish. Request panics return `internal_error`
 without taking down the daemon.
-The current daemon cannot bind a container or provide sensor coverage; strict
-workloads are refused by `sady run` until the launch handshake is implemented.
+
+The daemon binds launches by full Podman ID in the operator-configured store,
+recorded start time, init PID, cgroup and launch labels. It compares Podman's
+recorded `Config.CreateCommand` against the prepared arguments. That command
+format has been validated in one manual rootless Podman cycle; a Podman version
+change may alter it and cause binding to fail. The packaging integration tests
+should cover each supported Podman version before claiming compatibility.
+Launch IDs are single use and expire independently of new prepare calls. The
+daemon continues reconciling bound IDs after the client exits; persistence
+across daemon restart is a later slice. Remove events for bound IDs trigger at
+most one full store scan per five seconds; the five-second periodic scan
+processes queued hints and catches missed events. Binding failures remain
+visible in status. Source adapters are not yet active, so event-time, canary
+and remote-delivery requirements still refuse launch. Continuous pre-execution
+coverage remains unavailable.
+
+Until verified daemon interdiction is implemented, the CLI keeps the spec's
+local breach action for bound targets. The verified action slice must remove
+that local action in the same change that enables daemon actions, leaving one
+containment actor at a time.
+
+Reconciliation checks identity by full ID, init PID and start time. A legitimate
+container restart changes those values, leaving the target `uncertain` with no
+automatic rebind path today. A later identity-aware rebind flow must verify the
+new process before monitoring can resume. Bound targets are held in memory, so
+a daemon restart also loses that registry until persistence and recovery land.
+
+For rootless stores, the Podman socket and its inspection metadata are owned by
+the store user. That user can fabricate a target for their own store; bound
+status therefore does not attest to that user's integrity. Binding alone adds
+no action privilege beyond the user's Podman service. Host-side identity
+corroboration is required before future privileged daemon actions.
+
 Workloads can express minimums under `daemon` in their spec, for example
 `daemon: {required: true, event_time: true, remote_delivery: true}`.
 
@@ -373,11 +404,14 @@ newly installed CLI, so the socket protocol needs version negotiation in
 either layout.
 
 One `sady daemon` process runs on the host. `sady run` remains the workload
-launcher and CLI reporter. The daemon owns the Unix socket, target registry,
-host sensors, per-target polling, findings, remote delivery, and every
-containment decision for a bound target. Podman remains the authority for
-container lifecycle facts. The collector is an independent service; the
-daemon cannot configure its deadman alert from the host it watches.
+launcher and CLI reporter. In the current slice, the CLI owns breach actions
+for every target it supervises. The verified interdiction slice transfers
+ownership for bound targets to the daemon while removing the CLI action in the
+same change. The daemon owns the Unix socket and target registry now; host
+sensors, per-target polling, findings and remote delivery follow in later
+slices. Podman remains the authority for container lifecycle facts. The
+collector is an independent service; the daemon cannot configure its deadman
+alert from the host it watches.
 
 ```text
 sady run -- prepare --> daemon control API -- policy/coverage --> run

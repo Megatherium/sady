@@ -7,6 +7,7 @@
 package podman
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -14,6 +15,9 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -36,6 +40,8 @@ type Options struct {
 	SeccompProfileOverride string
 	DisableSeccomp         bool
 	ExtraArgs              []string
+	// RemoteSocket is set only from daemon host config, never a client path.
+	RemoteSocket string
 }
 
 // Engine is a podman-backed engine.Engine.
@@ -55,6 +61,7 @@ func New(opts Options) *Engine {
 }
 
 var _ engine.Engine = (*Engine)(nil)
+var _ engine.Inventory = (*Engine)(nil)
 
 // Name implements engine.Engine.
 func (e *Engine) Name() string { return e.opts.Binary }
@@ -80,7 +87,7 @@ func (e *Engine) Run(ctx context.Context, req engine.RunRequest) (string, error)
 			return "", err
 		}
 	}
-	args = append([]string{"run", "--detach", "--replace"}, args...)
+	args = LaunchArgs(args, req.Labels)
 
 	// podman prints the container id on stdout and diagnostics on stderr, so
 	// both are captured while still being forwarded to the caller's streams.
@@ -100,6 +107,30 @@ func (e *Engine) Run(ctx context.Context, req engine.RunRequest) (string, error)
 	return strings.TrimSpace(out.String()), nil
 }
 
+// LaunchArgs constructs the actual Podman run argv, including managed labels.
+// No implicit --replace is used: a duplicate name must be resolved explicitly.
+func LaunchArgs(rendered []string, labels map[string]string) []string {
+	args := []string{"run", "--detach"}
+	keys := make([]string, 0, len(labels))
+	for key := range labels {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		args = append(args, "--label="+key+"="+labels[key])
+	}
+	return append(args, rendered...)
+}
+
+// CreateCommandMatches verifies Podman's recorded invocation against the
+// prepared renderer output and launch labels. Missing history fails closed.
+func CreateCommandMatches(recorded, rendered []string, labels map[string]string) bool {
+	if len(recorded) == 0 || filepath.Base(recorded[0]) != "podman" {
+		return false
+	}
+	return slices.Equal(recorded[1:], LaunchArgs(rendered, labels))
+}
+
 func exitCode(err error) int {
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
@@ -109,7 +140,11 @@ func exitCode(err error) int {
 }
 
 func (e *Engine) command(ctx context.Context, args ...string) *exec.Cmd {
-	full := append(append([]string{}, e.opts.GlobalArgs...), args...)
+	full := append([]string{}, e.opts.GlobalArgs...)
+	if e.opts.RemoteSocket != "" {
+		full = append(full, "--remote", "--url=unix://"+e.opts.RemoteSocket)
+	}
+	full = append(full, args...)
 	return exec.CommandContext(ctx, e.opts.Binary, full...)
 }
 
@@ -137,6 +172,139 @@ func (e *Engine) Inspect(ctx context.Context, name string) (engine.State, error)
 		return engine.State{}, err
 	}
 	return decodeInspect(out)
+}
+
+// InspectID refuses shortened IDs and confirms Podman returned that exact ID.
+func (e *Engine) InspectID(ctx context.Context, id string) (engine.State, error) {
+	if !FullID(id) {
+		return engine.State{}, fmt.Errorf("invalid full container ID %q", id)
+	}
+	st, err := e.Inspect(ctx, id)
+	if err != nil {
+		return engine.State{}, err
+	}
+	if st.ID != id {
+		return engine.State{}, fmt.Errorf("inspect returned ID %q for requested ID %q", st.ID, id)
+	}
+	return st, nil
+}
+
+// FullID requires Podman's 64-digit immutable identity, not a reusable name
+// or abbreviated ID.
+func FullID(id string) bool {
+	if len(id) != 64 {
+		return false
+	}
+	for _, c := range id {
+		if c < '0' || c > '9' {
+			if c < 'a' || c > 'f' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ListManaged lists every state, then inspects each full ID independently.
+func (e *Engine) ListManaged(ctx context.Context) ([]engine.State, error) {
+	out, err := e.run(ctx, "ps", "--all", "--no-trunc", "--filter", "label=sady.managed=true", "--format", "json")
+	if err != nil {
+		return nil, err
+	}
+	var rows []struct {
+		ID string `json:"Id"`
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return nil, fmt.Errorf("decode managed Podman list: %w", err)
+	}
+	states := make([]engine.State, 0, len(rows))
+	for _, row := range rows {
+		st, err := e.InspectID(ctx, row.ID)
+		if err != nil {
+			if errors.Is(err, engine.ErrNotFound) {
+				continue
+			} // removed between ps and inspect
+			return nil, err
+		}
+		if st.Labels["sady.managed"] != "true" {
+			return nil, fmt.Errorf("managed list included unlabelled container %s", st.ID)
+		}
+		states = append(states, st)
+	}
+	return states, nil
+}
+
+// Events streams container lifecycle hints from this configured store.
+func (e *Engine) Events(ctx context.Context, since time.Time, emit func(engine.Event) error) error {
+	args := []string{"events", "--filter", "type=container", "--filter", "label=sady.managed=true", "--format", "json"}
+	if !since.IsZero() {
+		args = append(args, "--since", since.Format(time.RFC3339Nano))
+	}
+	cmd := e.command(ctx, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 1<<20)
+	var scanErr error
+	for scanner.Scan() {
+		var row struct {
+			ID       string          `json:"ID"`
+			Status   string          `json:"Status"`
+			Time     json.RawMessage `json:"time"`
+			TimeNano int64           `json:"timeNano"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &row); err != nil {
+			scanErr = fmt.Errorf("decode Podman event: %w", err)
+			break
+		}
+		if !FullID(row.ID) {
+			continue
+		}
+		at := time.Time{}
+		if row.TimeNano > 0 {
+			at = time.Unix(0, row.TimeNano)
+		} else if len(row.Time) > 0 && string(row.Time) != "null" {
+			if row.Time[0] == '"' {
+				var stamp string
+				if json.Unmarshal(row.Time, &stamp) == nil {
+					at = parseTime(stamp)
+				}
+			} else {
+				var seconds int64
+				if json.Unmarshal(row.Time, &seconds) == nil {
+					at = time.Unix(seconds, 0)
+				}
+			}
+		}
+		if err := emit(engine.Event{ContainerID: row.ID, Action: row.Status, At: at}); err != nil {
+			scanErr = err
+			break
+		}
+	}
+	if err := scanner.Err(); err != nil && scanErr == nil {
+		scanErr = err
+	}
+	if scanErr != nil {
+		_ = cmd.Process.Kill()
+	}
+	waitErr := cmd.Wait()
+	if scanErr != nil {
+		return scanErr
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if waitErr != nil {
+		return fmt.Errorf("podman events: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 // Logs implements engine.Engine.
@@ -204,11 +372,12 @@ type inspectJSON struct {
 		CgroupPath string `json:"CgroupPath"`
 	} `json:"State"`
 	Config struct {
-		User   string
-		Env    []string
-		Cmd    []string
-		Image  string
-		Labels map[string]string
+		User          string
+		Env           []string
+		Cmd           []string
+		Image         string
+		Labels        map[string]string
+		CreateCommand []string
 	} `json:"Config"`
 	Mounts []struct {
 		Type        string
@@ -281,6 +450,8 @@ func decodeInspect(raw []byte) (engine.State, error) {
 		RestartCount:    d.RestartCount,
 		CgroupPath:      d.State.CgroupPath,
 		Runtime:         d.OCIRuntime,
+		Labels:          d.Config.Labels,
+		CreateCommand:   d.Config.CreateCommand,
 		User:            d.Config.User,
 		Privileged:      hc.Privileged,
 		ReadOnlyRoot:    hc.ReadonlyRootfs,

@@ -48,6 +48,14 @@ type Options struct {
 	// NoRun attaches to an already-running container instead of starting a
 	// new one.
 	NoRun bool
+	// Start may prepare, launch and bind a managed target. Bound targets leave
+	// containment decisions to the daemon.
+	Start func(context.Context, engine.RunRequest) (StartResult, error)
+}
+
+type StartResult struct {
+	ID    string
+	Bound bool
 }
 
 // Result summarises a monitor run.
@@ -63,7 +71,8 @@ type Result struct {
 	// LastReport is the final verification report.
 	LastReport finding.Report
 	// Stopped is true when the loop ended because the container stopped.
-	Stopped bool
+	Stopped     bool
+	ContainerID string
 }
 
 // Monitor supervises one container.
@@ -111,17 +120,40 @@ func (m *Monitor) Run(ctx context.Context) (Result, error) {
 	log.Info("starting container", "engine", m.opts.Engine.Name(), "name", m.opts.Spec.Name,
 		"image", m.opts.Spec.Image, "args", args)
 
-	if !m.opts.NoRun {
-		id, err := m.opts.Engine.Run(ctx, engine.RunRequest{
+	target := m.opts.Spec.Name
+	bound := false
+	if m.opts.NoRun {
+		st, err := m.opts.Engine.Inspect(ctx, m.opts.Spec.Name)
+		if err != nil {
+			return res, fmt.Errorf("inspect attached container: %w", err)
+		}
+		if st.ID == "" {
+			return res, fmt.Errorf("attached container has no immutable ID")
+		}
+		target = st.ID
+		res.ContainerID = st.ID
+	} else {
+		req := engine.RunRequest{
 			Spec:   m.opts.Spec,
 			Args:   args,
 			Stdout: m.opts.Stdout,
 			Stderr: m.opts.Stderr,
-		})
+		}
+		var started StartResult
+		if m.opts.Start != nil {
+			started, err = m.opts.Start(ctx, req)
+		} else {
+			started.ID, err = m.opts.Engine.Run(ctx, req)
+		}
 		if err != nil {
 			return res, fmt.Errorf("run container %s: %w", m.opts.Spec.Name, err)
 		}
-		log.Info("container started", "id", id)
+		if started.ID == "" {
+			return res, fmt.Errorf("engine returned no container ID")
+		}
+		target, bound = started.ID, started.Bound
+		res.ContainerID = target
+		log.Info("container started", "id", target, "daemon_bound", bound)
 	}
 
 	actionSev := finding.Critical
@@ -131,7 +163,7 @@ func (m *Monitor) Run(ctx context.Context) (Result, error) {
 	acted := false
 
 	for {
-		rep, st, err := m.pass(ctx)
+		rep, st, err := m.pass(ctx, target)
 		if err != nil {
 			if errors.Is(err, engine.ErrNotFound) {
 				log.Warn("container no longer exists, stopping supervision", "name", m.opts.Spec.Name)
@@ -160,7 +192,10 @@ func (m *Monitor) Run(ctx context.Context) (Result, error) {
 			break
 		}
 
-		// Containment action. Only fires once, and only for the configured
+		// Until verified daemon interdiction exists, the CLI owns the spec's
+		// breach action for both bound and local-only targets. The daemon must
+		// take ownership in the same change that removes this local action.
+		// Containment action only fires once, and only for the configured
 		// severity: an agent that merely calls mount() is not grounds for
 		// killing it, but a critical finding already means containment
 		// failed.
@@ -168,7 +203,7 @@ func (m *Monitor) Run(ctx context.Context) (Result, error) {
 			acted = true
 			action := m.opts.Spec.Monitor.ActionOnBreach
 			log.Error("containment threshold reached, taking action", "action", action, "worst", worst.String())
-			if err := m.opts.Engine.Action(ctx, m.opts.Spec.Name, action); err != nil {
+			if err := m.opts.Engine.Action(ctx, target, action); err != nil {
 				log.Error("containment action failed", "action", action, "error", err)
 			}
 		}
@@ -186,7 +221,7 @@ func (m *Monitor) Run(ctx context.Context) (Result, error) {
 
 	// Final inspection after exit so the recorded state reflects the last
 	// thing the workload actually did.
-	if final, _, err := m.pass(ctx); err == nil {
+	if final, _, err := m.pass(ctx, target); err == nil {
 		res.Passes++
 		res.LastReport = final
 		if worst, any := m.opts.Reporter.Pass(ctx, final); any && worst > res.Worst {
@@ -198,10 +233,13 @@ func (m *Monitor) Run(ctx context.Context) (Result, error) {
 }
 
 // pass inspects the container and runs the verifier over the result.
-func (m *Monitor) pass(ctx context.Context) (finding.Report, engine.State, error) {
-	st, err := m.opts.Engine.Inspect(ctx, m.opts.Spec.Name)
+func (m *Monitor) pass(ctx context.Context, target string) (finding.Report, engine.State, error) {
+	st, err := m.opts.Engine.Inspect(ctx, target)
 	if err != nil {
 		return finding.Report{}, engine.State{}, err
+	}
+	if st.ID != target {
+		return finding.Report{}, engine.State{}, fmt.Errorf("inspected container ID %q differs from bound ID %q", st.ID, target)
 	}
 	rep := m.opts.Verifier.Verify(ctx, m.opts.Spec, st, m.opts.Clock())
 	return rep, st, nil

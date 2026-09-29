@@ -35,13 +35,22 @@ go build -o sady ./cmd/sady
 ./sady checks                           # list the checks that get applied
 ```
 
-The host daemon control socket can be started with `./sady daemon -f
-examples/daemon.yaml` after editing the UID, socket group and Podman store
-endpoint. `./sady status --socket /run/sady/daemon.sock --store user-1000`
-reports current coverage. The daemon is currently a control-plane skeleton:
-binding and host sensors are unavailable, and a workload with `daemon`
-requirements in its spec is refused before launch. Other runs remain local-only
-and report that downgrade.
+The host daemon can be started with `./sady daemon -f examples/daemon.yaml`
+after editing the UID, socket group and Podman service endpoint. `./sady status
+--socket /run/sady/daemon.sock --store user-1000` reports bound targets and
+coverage. `sady run` prepares with the daemon, launches with per-launch labels,
+and binds the full Podman ID. It falls back to local-only monitoring if the
+daemon or its configured store is unavailable under the default
+`--on-daemon-absent=warn_local` policy. Use `--on-daemon-absent=refuse` or a
+strict `daemon` requirement in the workload spec to refuse that downgrade.
+Event sensors and remote delivery are still pending, so requirements for those
+sources remain unmet. Continuous pre-execution coverage is always refused
+until a tested launch hook exists. Managed launches no longer use `--replace`;
+an existing name must be resolved explicitly.
+Until verified daemon interdiction is implemented, `sady run` still performs
+the spec's local breach action for bound targets. The action moves to the
+daemon in the same change that enables verified interdiction, so there is one
+containment actor at a time.
 The daemon combines its host launch requirements with workload minimums; a
 workload cannot weaken the host requirements.
 
