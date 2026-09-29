@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/sloth/sady/internal/daemon/config"
 	"github.com/sloth/sady/internal/daemon/protocol"
+	"github.com/sloth/sady/internal/daemon/store"
 	"github.com/sloth/sady/internal/engine"
 	"github.com/sloth/sady/internal/engine/podman"
 	"github.com/sloth/sady/internal/harden"
@@ -29,6 +31,7 @@ const RendererVersion = "sady/harden-v1"
 const maxPrepared = 4096
 const defaultPrepareTTL = 5 * time.Minute
 const reconcileInterval = 5 * time.Second
+const storeCallTimeout = 10 * time.Second
 const (
 	LabelLaunchID     = "sady.launch_id"
 	LabelPolicyDigest = "sady.policy_digest"
@@ -93,6 +96,11 @@ type TargetKey struct {
 
 type BoundTarget struct {
 	Key            TargetKey     `json:"key"`
+	TargetRef      string        `json:"target_ref,omitempty"`
+	PolicyDigest   string        `json:"policy_digest"`
+	ArgsDigest     string        `json:"args_digest"`
+	CommandDigest  string        `json:"command_digest"`
+	Renderer       string        `json:"renderer"`
 	Name           string        `json:"name"`
 	InitPID        int           `json:"init_pid"`
 	CgroupPath     string        `json:"cgroup_path"`
@@ -100,14 +108,18 @@ type BoundTarget struct {
 	StartToBindGap time.Duration `json:"start_to_bind_gap"`
 	Phase          string        `json:"phase"`
 	Reason         string        `json:"reason,omitempty"`
+	FinalizedAt    time.Time     `json:"finalized_at,omitempty"`
 }
 
 type Status struct {
-	StoreID  string           `json:"store_id,omitempty"`
-	Binding  string           `json:"binding"`
-	Coverage []Requirement    `json:"coverage"`
-	Targets  []BoundTarget    `json:"targets,omitempty"`
-	Unbound  []BindingFailure `json:"unbound,omitempty"`
+	StoreID         string           `json:"store_id,omitempty"`
+	Binding         string           `json:"binding"`
+	Coverage        []Requirement    `json:"coverage"`
+	Targets         []BoundTarget    `json:"targets,omitempty"`
+	Unbound         []BindingFailure `json:"unbound,omitempty"`
+	Incidents       []Incident       `json:"incidents,omitempty"`
+	RecoveryWarning string           `json:"recovery_warning,omitempty"`
+	Journal         JournalHealth    `json:"journal"`
 }
 
 type BindingFailure struct {
@@ -135,14 +147,21 @@ type Service struct {
 	Config             config.Config
 	mu                 sync.Mutex
 	prepared           map[string]prepared
+	bindingAttempts    map[string]bindingAttempt
 	targets            map[string]BoundTarget
 	failures           []BindingFailure
 	inventories        map[string]engine.Inventory
-	reconcileLocks     map[string]*sync.Mutex
+	reconcileLocks     map[string]chan struct{}
 	pendingRemovals    map[string]map[string]struct{}
 	lastEventReconcile map[string]time.Time
+	journal            *store.Journal
+	incidents          map[string]Incident
+	recoveryWarning    string
+	recoveryAt         time.Time
 	bootID             string
+	storeTimeout       time.Duration
 	prepareTTL         time.Duration
+	compactAtBytes     int64
 }
 
 func New(c config.Config) *Service {
@@ -155,12 +174,16 @@ func New(c config.Config) *Service {
 
 // NewWithInventories is used by tests and by services with a custom store adapter.
 func NewWithInventories(c config.Config, inventories map[string]engine.Inventory) *Service {
+	return newWithInventories(c, inventories, storeCallTimeout)
+}
+
+func newWithInventories(c config.Config, inventories map[string]engine.Inventory, timeout time.Duration) *Service {
 	bootID, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	locks := make(map[string]*sync.Mutex, len(c.Stores))
+	locks := make(map[string]chan struct{}, len(c.Stores))
 	for _, store := range c.Stores {
-		locks[store.ID] = &sync.Mutex{}
+		locks[store.ID] = make(chan struct{}, 1)
 	}
-	return &Service{Config: c, prepared: make(map[string]prepared), targets: make(map[string]BoundTarget), inventories: inventories, reconcileLocks: locks, pendingRemovals: make(map[string]map[string]struct{}), lastEventReconcile: make(map[string]time.Time), bootID: string(bytes.TrimSpace(bootID)), prepareTTL: defaultPrepareTTL}
+	return &Service{Config: c, prepared: make(map[string]prepared), bindingAttempts: make(map[string]bindingAttempt), targets: make(map[string]BoundTarget), incidents: make(map[string]Incident), inventories: inventories, reconcileLocks: locks, pendingRemovals: make(map[string]map[string]struct{}), lastEventReconcile: make(map[string]time.Time), bootID: string(bytes.TrimSpace(bootID)), storeTimeout: timeout, prepareTTL: defaultPrepareTTL, compactAtBytes: compactGrowthBytes}
 }
 
 func (s *Service) Handle(ctx context.Context, peer protocol.Peer, req protocol.Request) protocol.Response {
@@ -208,6 +231,20 @@ func (s *Service) Handle(ctx context.Context, peer protocol.Peer, req protocol.R
 		var target TargetRequest
 		if err := protocol.DecodeStrict(req.Payload, &target); err != nil || target.TargetKey == "" {
 			return protocol.Failure("malformed_request", "target_key is required")
+		}
+		if req.Method == "reset" {
+			count, known, err := s.resetIncidents(target.TargetKey)
+			if err != nil {
+				return protocol.Failure("storage_unavailable", err.Error())
+			}
+			if known {
+				message := "incidents reset"
+				if count == 0 {
+					message = "no incidents to reset"
+				}
+				return protocol.Response{Version: protocol.Version, Data: map[string]any{"reset_incidents": count, "message": message}}
+			}
+			return protocol.Failure("target_unknown", "target has no recorded binding or incidents")
 		}
 		return protocol.Failure("target_unbound", "no verified target is bound; operator action was not performed")
 	default:
@@ -279,7 +316,7 @@ func (s *Service) prepare(ctx context.Context, peer protocol.Peer, req protocol.
 	bindingReady := false
 	bindingReason := "configured Podman store is unavailable"
 	if inventory != nil {
-		states, err := inventory.ListManaged(ctx)
+		states, err := s.listManaged(ctx, req.StoreID)
 		if err == nil {
 			bindingReady = true
 			bindingReason = ""
@@ -330,7 +367,11 @@ func (s *Service) prepare(ctx context.Context, peer protocol.Peer, req protocol.
 	if len(s.prepared) >= maxPrepared {
 		return protocol.Failure("capacity_exceeded", "too many pending launches")
 	}
-	s.prepared[result.LaunchID] = prepared{owner: peer.UID, store: req.StoreID, expires: result.ExpiresAt, preparedAt: time.Now(), spec: completed, args: expected, policyDigest: result.PolicyDigest, argsDigest: result.ArgsDigest, bindReady: bindingReady}
+	entry := prepared{owner: peer.UID, store: req.StoreID, expires: result.ExpiresAt, preparedAt: time.Now(), spec: completed, args: expected, policyDigest: result.PolicyDigest, argsDigest: result.ArgsDigest, bindReady: bindingReady}
+	if err := s.persist("prepare", preparedRecord{ID: result.LaunchID, Owner: entry.owner, Store: entry.store, Expires: entry.expires, PreparedAt: entry.preparedAt, Spec: entry.spec, Args: entry.args, PolicyDigest: entry.policyDigest, ArgsDigest: entry.argsDigest, BindReady: entry.bindReady}); err != nil {
+		return protocol.Failure("storage_unavailable", err.Error())
+	}
+	s.prepared[result.LaunchID] = entry
 	launchID := result.LaunchID
 	time.AfterFunc(time.Until(result.ExpiresAt), func() { s.mu.Lock(); delete(s.prepared, launchID); s.mu.Unlock() })
 	return protocol.Response{Version: protocol.Version, Data: result}
@@ -349,18 +390,25 @@ func (s *Service) bind(ctx context.Context, peer protocol.Peer, req protocol.Req
 	}
 	s.mu.Lock()
 	p, ok := s.prepared[body.LaunchID]
-	if ok && p.owner == peer.UID && p.store == req.StoreID {
+	valid := ok && p.owner == peer.UID && p.store == req.StoreID && time.Now().Before(p.expires)
+	if valid {
+		attempt := bindingAttempt{StoreID: req.StoreID, LaunchID: body.LaunchID, ContainerID: body.ContainerID, At: time.Now()}
+		if err := s.persist("attempt", attempt); err != nil {
+			s.mu.Unlock()
+			return protocol.Failure("storage_unavailable", err.Error())
+		}
 		delete(s.prepared, body.LaunchID)
+		s.bindingAttempts[body.LaunchID] = attempt
 	}
 	s.mu.Unlock()
-	if !ok || p.owner != peer.UID || p.store != req.StoreID || time.Now().After(p.expires) {
+	if !valid {
 		return protocol.Failure("unknown_launch", "launch is absent, expired, or belongs to another peer/store")
 	}
 	inventory := s.inventories[req.StoreID]
 	if inventory == nil || !p.bindReady {
 		return s.rejectBind(req.StoreID, body, "binding_unavailable", "configured Podman store is unavailable")
 	}
-	st, err := inventory.InspectID(ctx, body.ContainerID)
+	st, err := s.inspectID(ctx, req.StoreID, body.ContainerID)
 	if err != nil {
 		return s.rejectBind(req.StoreID, body, "inspect_failed", fmt.Sprintf("cannot inspect exact container ID in configured store: %v", err))
 	}
@@ -397,15 +445,29 @@ func (s *Service) bind(ctx context.Context, peer protocol.Peer, req protocol.Req
 		return s.rejectBind(req.StoreID, body, "identity_incomplete", "container start time is in the future")
 	}
 	target := BoundTarget{Key: TargetKey{BootID: s.bootID, StoreID: req.StoreID, ContainerID: st.ID, LaunchID: body.LaunchID, StartedAt: st.StartedAt}, Name: st.Name, InitPID: st.PID, CgroupPath: st.CgroupPath, BoundAt: now, StartToBindGap: gap, Phase: "monitoring"}
+	target.TargetRef = target.Key.String()
+	target.PolicyDigest, target.ArgsDigest, target.Renderer = p.policyDigest, p.argsDigest, RendererVersion
+	target.CommandDigest = commandDigest(st.CreateCommand)
 	s.mu.Lock()
+	if err := s.persist("target", target); err != nil {
+		s.mu.Unlock()
+		return protocol.Failure("storage_unavailable", err.Error())
+	}
 	s.targets[req.StoreID+":"+st.ID] = target
+	delete(s.bindingAttempts, body.LaunchID)
 	s.mu.Unlock()
 	return protocol.Response{Version: protocol.Version, Data: target}
 }
 
 func (s *Service) rejectBind(storeID string, req BindRequest, code, reason string) protocol.Response {
 	s.mu.Lock()
-	s.failures = append(s.failures, BindingFailure{StoreID: storeID, LaunchID: req.LaunchID, ContainerID: req.ContainerID, Code: code, Reason: reason, At: time.Now()})
+	failure := BindingFailure{StoreID: storeID, LaunchID: req.LaunchID, ContainerID: req.ContainerID, Code: code, Reason: reason, At: time.Now()}
+	if err := s.persist("failure", failure); err != nil {
+		s.mu.Unlock()
+		return protocol.Failure("storage_unavailable", err.Error())
+	}
+	s.failures = append(s.failures, failure)
+	delete(s.bindingAttempts, req.LaunchID)
 	if len(s.failures) > 1024 {
 		s.failures = append([]BindingFailure(nil), s.failures[len(s.failures)-1024:]...)
 	}
@@ -433,7 +495,7 @@ func (s *Service) coverage() []Requirement {
 }
 
 func (s *Service) status(storeID string, uid uint32) Status {
-	result := Status{StoreID: storeID, Binding: "no active bound target", Coverage: s.coverage()}
+	result := Status{StoreID: storeID, Binding: "no active bound target", Coverage: s.coverage(), RecoveryWarning: s.recoveryWarning, Journal: s.journalHealth()}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, target := range s.targets {
@@ -444,6 +506,7 @@ func (s *Service) status(storeID string, uid uint32) Status {
 		if !ok || (uid != 0 && store.OwnerUID != uid) {
 			continue
 		}
+		target.TargetRef = target.Key.String()
 		result.Targets = append(result.Targets, target)
 		if target.Phase == "monitoring" {
 			result.Binding = "active"
@@ -461,7 +524,18 @@ func (s *Service) status(storeID string, uid uint32) Status {
 		}
 		result.Unbound = append(result.Unbound, failure)
 	}
+	for _, incident := range s.incidents {
+		if storeID != "" && incident.Target.StoreID != storeID {
+			continue
+		}
+		store, ok := s.Config.Store(incident.Target.StoreID)
+		if !ok || (uid != 0 && store.OwnerUID != uid) {
+			continue
+		}
+		result.Incidents = append(result.Incidents, incident)
+	}
 	sort.Slice(result.Targets, func(i, j int) bool { return result.Targets[i].Key.ContainerID < result.Targets[j].Key.ContainerID })
+	sort.Slice(result.Incidents, func(i, j int) bool { return result.Incidents[i].ID < result.Incidents[j].ID })
 	return result
 }
 
@@ -472,19 +546,16 @@ func (s *Service) ReconcileStore(ctx context.Context, storeID string) error {
 	if inventory == nil || lock == nil {
 		return fmt.Errorf("store %s has no inventory", storeID)
 	}
-	lock.Lock()
-	defer lock.Unlock()
-	states, err := inventory.ListManaged(ctx)
+	ctx, cancel := context.WithTimeout(ctx, s.storeTimeout)
+	defer cancel()
+	select {
+	case lock <- struct{}{}:
+		defer func() { <-lock }()
+	case <-ctx.Done():
+		return s.storeUnavailable(storeID, ctx.Err())
+	}
+	states, err := s.listManaged(ctx, storeID)
 	if err != nil {
-		s.mu.Lock()
-		for key, target := range s.targets {
-			if target.Key.StoreID == storeID {
-				target.Phase = "uncertain"
-				target.Reason = "store unavailable: " + err.Error()
-				s.targets[key] = target
-			}
-		}
-		s.mu.Unlock()
 		return err
 	}
 	byID := make(map[string]engine.State, len(states))
@@ -502,6 +573,7 @@ func (s *Service) ReconcileStore(ctx context.Context, storeID string) error {
 			continue
 		}
 		st, found := byID[target.Key.ContainerID]
+		prior := target
 		switch {
 		case target.Phase == "finalized" && !found:
 			// A Podman remove event confirmed that this exact ID was removed.
@@ -511,18 +583,39 @@ func (s *Service) ReconcileStore(ctx context.Context, storeID string) error {
 			target.Phase, target.Reason = "uncertain", "name reused by a different container ID"
 		case !found && hasRemoval(removals, target.Key.ContainerID):
 			target.Phase, target.Reason = "finalized", "Podman reported removal of exact bound ID"
+			target.FinalizedAt = time.Now()
 		case !found:
 			target.Phase, target.Reason = "uncertain", "bound container ID is absent from managed store list"
+		case target.Key.BootID != s.bootID:
+			target.Phase, target.Reason = "uncertain", "bound target belongs to a different host boot"
+		case !boundStateMatches(target, st):
+			target.Phase, target.Reason = "uncertain", "bound identity changed during reconciliation"
 		case !st.Running:
 			target.Phase, target.Reason = "stopped", ""
-		case !st.StartedAt.Equal(target.Key.StartedAt) || st.PID != target.InitPID || st.CgroupPath != target.CgroupPath || st.Labels[LabelLaunchID] != target.Key.LaunchID:
-			target.Phase, target.Reason = "uncertain", "bound identity changed during reconciliation"
 		default:
 			target.Phase, target.Reason = "monitoring", ""
 		}
-		s.targets[key] = target
+		if target != prior {
+			if err := s.persist("target", target); err != nil {
+				return err
+			}
+			s.targets[key] = target
+		}
 	}
-	return nil
+	return s.pruneFinalizedLocked(time.Now())
+}
+
+func boundStateMatches(target BoundTarget, st engine.State) bool {
+	if !st.StartedAt.Equal(target.Key.StartedAt) ||
+		st.Labels["sady.managed"] != "true" ||
+		st.Labels[LabelLaunchID] != target.Key.LaunchID ||
+		st.Labels[LabelPolicyDigest] != target.PolicyDigest ||
+		st.Labels[LabelArgsDigest] != target.ArgsDigest ||
+		st.Labels[LabelRenderer] != target.Renderer ||
+		commandDigest(st.CreateCommand) != target.CommandDigest {
+		return false
+	}
+	return !st.Running || (st.PID == target.InitPID && st.CgroupPath == target.CgroupPath)
 }
 
 func hasRemoval(removals map[string]struct{}, id string) bool {
@@ -573,11 +666,11 @@ func (s *Service) Run(ctx context.Context) {
 				if inventory == nil {
 					return
 				}
-				err := inventory.Events(ctx, time.Now().Add(-time.Minute), func(event engine.Event) error { return s.observeEvent(ctx, storeID, event) })
+				err := s.storeEvents(ctx, storeID)
 				if ctx.Err() != nil {
 					return
 				}
-				if err != nil {
+				if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 					slog.Warn("Podman events unavailable", "store", storeID, "error", err)
 				}
 				select {
@@ -587,11 +680,24 @@ func (s *Service) Run(ctx context.Context) {
 				}
 			}
 		}()
-	}
-	for _, store := range s.Config.Stores {
-		if err := s.ReconcileStore(ctx, store.ID); err != nil {
-			slog.Warn("Podman reconciliation unavailable", "store", store.ID, "error", err)
-		}
+		// Each store has its own worker, so a stalled endpoint cannot delay
+		// periodic reconciliation of another user's store.
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			ticker := time.NewTicker(reconcileInterval)
+			defer ticker.Stop()
+			for ctx.Err() == nil {
+				if err := s.ReconcileStore(ctx, storeID); err != nil && ctx.Err() == nil {
+					slog.Warn("Podman reconciliation unavailable", "store", storeID, "error", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
 	}
 	ticker := time.NewTicker(reconcileInterval)
 	defer ticker.Stop()
@@ -601,10 +707,8 @@ func (s *Service) Run(ctx context.Context) {
 			workers.Wait()
 			return
 		case <-ticker.C:
-			for _, store := range s.Config.Stores {
-				if err := s.ReconcileStore(ctx, store.ID); err != nil {
-					slog.Warn("Podman reconciliation unavailable", "store", store.ID, "error", err)
-				}
+			if err := s.CompactIfNeeded(); err != nil {
+				slog.Error("daemon journal compaction failed", "error", err)
 			}
 		}
 	}

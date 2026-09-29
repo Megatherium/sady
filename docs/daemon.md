@@ -352,13 +352,35 @@ format has been validated in one manual rootless Podman cycle; a Podman version
 change may alter it and cause binding to fail. The packaging integration tests
 should cover each supported Podman version before claiming compatibility.
 Launch IDs are single use and expire independently of new prepare calls. The
-daemon continues reconciling bound IDs after the client exits; persistence
-across daemon restart is a later slice. Remove events for bound IDs trigger at
-most one full store scan per five seconds; the five-second periodic scan
-processes queued hints and catches missed events. Binding failures remain
+daemon continues reconciling bound IDs after the client exits. It now journals
+prepare, bind, lifecycle, incident intent, action result and operator reset
+records under the configured `state_dir`, and rechecks recovered IDs in their
+authorized Podman stores before reporting them as monitoring. A truncated
+final journal frame is discarded with a recovery warning; checksum corruption
+refuses daemon startup. Finalized targets are retained for at most seven days
+and capped at 256 in the registry. Periodic compaction removes superseded
+records and pruned targets from disk. Status exposes each target's
+`target_ref` for an authorized operator reset. Reset of a known target with no
+incidents returns an explicit zero count and "no incidents to reset" message.
+Status reports `journal.state` as `ok` or `faulted`, with the error summary for
+a fault. Torn-tail recovery includes a warning, host boot ID and recovery
+timestamp under `journal.recovery`; it clears on the next clean daemon startup.
+Remove events for bound IDs
+trigger at most one full store scan per five seconds; the five-second periodic
+scan processes queued hints and catches missed events. Binding failures remain
 visible in status. Source adapters are not yet active, so event-time, canary
 and remote-delivery requirements still refuse launch. Continuous pre-execution
 coverage remains unavailable.
+
+Every daemon store inventory operation has a ten-second deadline, covering
+the complete managed-container scan rather than each individual Podman
+subcommand. Control request handlers also respect the shorter five-second
+socket budget, reserving time to return a degraded response. Startup checks
+stores concurrently; each store has an independent periodic worker. A timed
+out list or bind inspection leaves the store's existing targets `uncertain`
+and retries continue. Event subscriptions have ten-second leases and reconnect
+after two seconds; an idle subscription's lease expiry alone does not prove
+store failure. Independent inventory checks establish store availability.
 
 Until verified daemon interdiction is implemented, the CLI keeps the spec's
 local breach action for bound targets. The verified action slice must remove
@@ -368,8 +390,11 @@ containment actor at a time.
 Reconciliation checks identity by full ID, init PID and start time. A legitimate
 container restart changes those values, leaving the target `uncertain` with no
 automatic rebind path today. A later identity-aware rebind flow must verify the
-new process before monitoring can resume. Bound targets are held in memory, so
-a daemon restart also loses that registry until persistence and recovery land.
+new process before monitoring can resume. After a daemon restart, recovered
+targets stay uncertain until the configured store confirms their exact ID,
+launch and policy labels, recorded creation command, start time, init PID and
+cgroup path. An interrupted bind attempt appears as unbound instead of silently
+becoming a monitored target.
 
 For rootless stores, the Podman socket and its inspection metadata are owned by
 the store user. That user can fabricate a target for their own store; bound
@@ -528,10 +553,10 @@ incident is open or after an action. An expired `prepared` launch is
 abandoned. A bind failure is recorded as `unbound`, with no action authority.
 Client disconnect does not change `monitoring`. Podman exit moves a target to
 `stopped` only after a final inspect and evidence flush. Restart replays the
-journal, inspects every
-live bound ID in its authorized store, and marks uncertain identity as
-`unbound`; it does not silently rearm an incident. A reused name or a new
-container ID is a new target.
+journal, inspects every live bound ID in its authorized store, and marks
+unverified identity as `uncertain` with no action authority. Interrupted bind
+attempts appear as `unbound`; restart does not silently rearm an incident. A
+reused name or a new container ID is a new target.
 
 The daemon runs one source instance per host mechanism, not per container.
 Each source writes to a bounded ingress queue; a full queue increments a
@@ -564,6 +589,25 @@ unacknowledged records in order after restart and compact only acknowledged
 segments. Bound disk use; an exhausted spool is a high-severity evidence-loss
 state, not a reason to block containment. The remote collector deduplicates
 by host ID, boot ID and sequence number.
+
+The current registry journal syncs every prepare, bind attempt, verified bind,
+lifecycle transition, binding failure, incident intent/result and operator
+reset before publishing the corresponding state. Both the length header and
+payload have checksums. `state.lock` holds the process lock across atomic
+journal replacement. The configured state directory must belong to the daemon
+user and deny all group/other permissions (normally mode `0700`); state files
+are private regular files (mode `0600`). Existing directories with broader
+permissions are rejected rather than silently changed.
+
+After another 8 MiB of journal growth, the periodic worker writes and syncs a
+complete snapshot, atomically replaces the journal and syncs the directory.
+An unpublished replacement is ignored after a crash. The snapshot preserves
+live targets, unexpired prepares, binds still awaiting inspection, recent
+finalized targets, the last 1,024 binding failures and all incident decisions,
+including operator resets. The growth threshold is added to the snapshot
+size, so a large live registry does not trigger compaction on every tick.
+Incident history and live registry size remain part of the retained state;
+8 MiB is a compaction interval, not a maximum journal size.
 
 Coverage is a separate state vector per target and objective (event-time
 namespace changes, denial attempts, canary attribution, egress attempts,

@@ -257,7 +257,8 @@ func serveConn(ctx context.Context, c *net.UnixConn, h Handler) {
 			_ = WriteFrame(c, Failure("internal_error", "daemon request failed"))
 		}
 	}()
-	_ = c.SetDeadline(time.Now().Add(Deadline))
+	deadline := time.Now().Add(Deadline)
+	_ = c.SetDeadline(deadline)
 	if ctx.Err() != nil {
 		_ = WriteFrame(c, Failure("server_shutting_down", "daemon is shutting down"))
 		return
@@ -295,7 +296,11 @@ func serveConn(ctx context.Context, c *net.UnixConn, h Handler) {
 		_ = WriteFrame(c, resp)
 		return
 	}
-	_ = WriteFrame(c, h.Handle(ctx, peer, req))
+	// Bound handler work as well as socket I/O. Leave a small window to send
+	// the degraded response before the connection's write deadline expires.
+	requestCtx, cancel := context.WithDeadline(ctx, deadline.Add(-100*time.Millisecond))
+	defer cancel()
+	_ = WriteFrame(c, h.Handle(requestCtx, peer, req))
 }
 
 func Call(ctx context.Context, path string, req Request) (Response, error) {

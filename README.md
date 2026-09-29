@@ -43,6 +43,8 @@ and binds the full Podman ID. It falls back to local-only monitoring if the
 daemon or its configured store is unavailable under the default
 `--on-daemon-absent=warn_local` policy. Use `--on-daemon-absent=refuse` or a
 strict `daemon` requirement in the workload spec to refuse that downgrade.
+The daemon journals bound identities and incident decisions in its configured
+`state_dir` and reconciles them with Podman after restart.
 Event sensors and remote delivery are still pending, so requirements for those
 sources remain unmet. Continuous pre-execution coverage is always refused
 until a tested launch hook exists. Managed launches no longer use `--replace`;

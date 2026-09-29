@@ -25,6 +25,34 @@ func (h echoHandler) Handle(_ context.Context, p Peer, r Request) Response {
 	return Response{Version: Version, Data: r.Method}
 }
 
+func TestRequestHandlerHasBoundedContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sady.sock")
+	l, err := Listen(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	observed := make(chan time.Duration, 1)
+	h := handlerFunc(func(ctx context.Context, _ Peer, _ Request) Response {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			observed <- 0
+		} else {
+			observed <- time.Until(deadline)
+		}
+		return Response{Version: Version}
+	})
+	go func() { done <- Serve(ctx, l, h) }()
+	defer func() { cancel(); <-done }()
+	if resp, err := Call(t.Context(), path, Request{Method: "status"}); err != nil || resp.Error != nil {
+		t.Fatalf("request failed: %+v %v", resp, err)
+	}
+	if remaining := <-observed; remaining <= 0 || remaining > Deadline-100*time.Millisecond {
+		t.Fatalf("handler deadline did not reserve response time: %s", remaining)
+	}
+}
+
 func TestSocketFramesVersionsAndPeerCred(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sady.sock")
 	l, err := Listen(path, nil)

@@ -115,13 +115,17 @@ func cmdDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
+	svc, err := service.Open(c)
+	if err != nil {
+		return fmt.Errorf("open daemon state: %w", err)
+	}
+	defer svc.Close()
 	l, err := protocol.Listen(c.Socket, c.SocketGID)
 	if err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	svc := service.New(c)
 	done := make(chan struct{})
 	go func() { svc.Run(ctx); close(done) }()
 	slog.Info("daemon control socket ready", "socket", c.Socket)
