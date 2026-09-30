@@ -22,6 +22,23 @@ type testSource struct {
 	done    chan error
 }
 
+type delayedReprobeSource struct {
+	*testSource
+	hold    atomic.Bool
+	release chan struct{}
+}
+
+func (f *delayedReprobeSource) Probe(ctx context.Context) (source.Probe, error) {
+	if f.hold.Load() {
+		select {
+		case <-ctx.Done():
+			return source.Probe{}, ctx.Err()
+		case <-f.release:
+		}
+	}
+	return f.testSource.Probe(ctx)
+}
+
 func (f *testSource) Name() string { return f.name }
 func (f *testSource) Probe(context.Context) (source.Probe, error) {
 	return source.Probe{Available: true, Scope: source.Scope{Stores: []string{"mine"}}, Capabilities: []source.Capability{f.cap}}, nil
@@ -126,6 +143,48 @@ func TestStrictPrepareUsesLiveSourceHealthAndStoreScope(t *testing.T) {
 	resp := s.Handle(t.Context(), protocol.Peer{UID: 0}, protocol.Request{Method: "reprobe"})
 	if resp.Error != nil || adapters[0].starts.Load() != before+1 || !resp.Data.(Status).Sources[0].Healthy {
 		t.Fatalf("operator reprobe did not refresh source attachment: %+v", resp)
+	}
+}
+
+func TestOperatorReprobeRepliesBeforeSocketDeadlineAndExposesEventualOutcome(t *testing.T) {
+	s := NewWithInventories(testConfig(uint32(os.Getuid())), map[string]engine.Inventory{"mine": &fakeInventory{states: map[string]engine.State{}}})
+	s.sources = source.New(source.Options{HealthInterval: time.Hour, CallTimeout: 2 * protocol.Deadline})
+	f := &delayedReprobeSource{testSource: &testSource{name: "sensor", cap: source.Capability{Objective: source.RemoteDelivery, Mode: source.Delivery}}, release: make(chan struct{})}
+	f.healthy.Store(true)
+	if err := s.sources.Register(f); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.sources.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	waitForSources(t, func() bool { return s.sources.StatusFor("sensor").Healthy })
+	f.hold.Store(true)
+	defer close(f.release)
+	started := time.Now()
+	response := s.Handle(t.Context(), protocol.Peer{UID: 0}, protocol.Request{Method: "reprobe"})
+	if elapsed := time.Since(started); elapsed >= protocol.Deadline {
+		t.Fatalf("reprobe exceeded socket reply budget: %s", elapsed)
+	}
+	if response.Error == nil || response.Error.Code != "source_reprobe_pending" {
+		t.Fatalf("slow refresh was not an explicit pending reply: %+v", response.Error)
+	}
+	status := response.Data.(Status).Sources[0]
+	if status.Reprobe == nil || status.Reprobe.State != "running" || status.Reprobe.StartedAt.IsZero() || status.Healthy {
+		t.Fatalf("pending source refresh hidden or falsely healthy: %+v", status)
+	}
+	f.hold.Store(false)
+	f.release <- struct{}{}
+	waitForSources(t, func() bool { return s.sources.StatusFor("sensor").Reprobe.State == "completed" })
+	status = s.status("", 0).Sources[0]
+	if !status.Healthy || status.Reprobe.CompletedAt.IsZero() || status.Session <= 1 {
+		t.Fatal("eventual refresh completion missing from status")
 	}
 }
 

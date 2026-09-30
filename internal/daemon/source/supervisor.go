@@ -22,20 +22,45 @@ type Options struct {
 	Clock          func() time.Time
 }
 
-type probeRequest struct{ done chan error }
+var ErrReprobePending = errors.New("source reprobe continues asynchronously; inspect source reprobe status")
+
+// ReprobeWaitError consistently describes an expired/canceled operator wait.
+// Pending distinguishes accepted work from expiry before anything was queued.
+// The context cause and, when applicable, ErrReprobePending remain matchable.
+type ReprobeWaitError struct {
+	Cause   error
+	Pending bool
+}
+
+func (e *ReprobeWaitError) Error() string {
+	if e.Pending {
+		return fmt.Sprintf("%s: %v", ErrReprobePending, e.Cause)
+	}
+	return fmt.Sprintf("source reprobe wait ended before queueing: %v", e.Cause)
+}
+func (e *ReprobeWaitError) Unwrap() error { return e.Cause }
+func (e *ReprobeWaitError) Is(target error) bool {
+	return e.Pending && target == ErrReprobePending
+}
+
+type probeRequest struct {
+	done   chan error
+	status *ReprobeStatus
+}
 
 type entry struct {
-	mu            sync.Mutex
-	adapter       Source
-	status        Status
-	ingress       chan Observation
-	reprobe       chan probeRequest
-	accepting     bool
-	sequence      uint64
-	sensorCounter uint64
-	gap           bool
-	stopFailed    bool
-	watchCancel   context.CancelFunc
+	mu               sync.Mutex
+	adapter          Source
+	status           Status
+	ingress          chan Observation
+	reprobe          chan probeRequest
+	accepting        bool
+	sequence         uint64
+	sensorCounter    uint64
+	gap              bool
+	stopFailed       bool
+	lifecycleStopped bool
+	watchCancel      context.CancelFunc
 }
 
 type Supervisor struct {
@@ -162,6 +187,8 @@ func (s *Supervisor) Next(ctx context.Context) (Observation, error) {
 
 // Reprobe requests a fresh stop/probe/attach for every mechanism, concurrently.
 // All adapter calls for one source remain serialized by its lifecycle worker.
+// An expired wait does not cancel queued lifecycle work. Per-source status
+// records its eventual outcome; one queued request per source bounds retries.
 func (s *Supervisor) Reprobe(ctx context.Context) error {
 	s.mu.Lock()
 	running := s.running
@@ -170,24 +197,33 @@ func (s *Supervisor) Reprobe(ctx context.Context) error {
 		return errors.New("source supervisor is not running")
 	}
 	var pending []chan error
+	var errs []error
 	for _, e := range s.entryList() {
-		request := probeRequest{done: make(chan error, 1)}
+		if err := ctx.Err(); err != nil {
+			return &ReprobeWaitError{Cause: err, Pending: len(pending) != 0}
+		}
+		e.mu.Lock()
+		if e.lifecycleStopped {
+			errs = append(errs, fmt.Errorf("source %s supervisor stopped", e.status.Name))
+			e.mu.Unlock()
+			continue
+		}
+		request := probeRequest{done: make(chan error, 1), status: &ReprobeStatus{State: "queued", RequestedAt: s.opts.Clock()}}
 		select {
 		case e.reprobe <- request:
+			e.status.Reprobe = request.status
 			pending = append(pending, request.done)
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-s.done:
-			return errors.New("source supervisor stopped")
+		default:
+			errs = append(errs, fmt.Errorf("source %s already has a queued reprobe", e.status.Name))
 		}
+		e.mu.Unlock()
 	}
-	var errs []error
 	for _, done := range pending {
 		select {
 		case err := <-done:
 			errs = append(errs, err)
 		case <-ctx.Done():
-			return ctx.Err()
+			return &ReprobeWaitError{Cause: ctx.Err(), Pending: true}
 		case <-s.done:
 			return errors.New("source supervisor stopped")
 		}
@@ -219,6 +255,10 @@ func (s *Supervisor) statusEntry(e *entry, now time.Time) Status {
 	status := e.status
 	status.Scope.Stores = slices.Clone(status.Scope.Stores)
 	status.Capabilities = slices.Clone(status.Capabilities)
+	if status.Reprobe != nil {
+		progress := *status.Reprobe
+		status.Reprobe = &progress
+	}
 	e.mu.Unlock()
 	if status.Active && (status.LastCheck.IsZero() || now.Sub(status.LastCheck) > s.opts.StaleAfter) {
 		status.State, status.Healthy, status.Reason = "degraded", false, "source health is stale or missing"
@@ -233,16 +273,29 @@ func (s *Supervisor) runSource(ctx context.Context, e *entry) {
 	for {
 		select {
 		case <-ctx.Done():
+			e.mu.Lock()
+			e.lifecycleStopped = true
+			e.mu.Unlock()
 			_ = s.stop(e, "source supervisor stopped")
-			return
+			for {
+				select {
+				case request := <-e.reprobe:
+					s.finishReprobe(e, request, ctx.Err())
+				default:
+					return
+				}
+			}
 		case request := <-e.reprobe:
+			e.mu.Lock()
+			request.status.State, request.status.StartedAt = "running", s.opts.Clock()
+			e.mu.Unlock()
 			if err := s.stop(e, "source reprobe requested"); err != nil {
-				request.done <- err
+				s.finishReprobe(e, request, err)
 				activation = Activation{}
 				continue
 			}
 			activation, attachErr = s.attach(ctx, e)
-			request.done <- attachErr
+			s.finishReprobe(e, request, attachErr)
 		case err := <-activation.Done:
 			reason := "source worker exited"
 			if err != nil {
@@ -265,6 +318,16 @@ func (s *Supervisor) runSource(ctx context.Context, e *entry) {
 			}
 		}
 	}
+}
+
+func (s *Supervisor) finishReprobe(e *entry, request probeRequest, err error) {
+	e.mu.Lock()
+	request.status.State, request.status.CompletedAt = "completed", s.opts.Clock()
+	if err != nil {
+		request.status.State, request.status.Error = "failed", err.Error()
+	}
+	e.mu.Unlock()
+	request.done <- err
 }
 
 func (s *Supervisor) attach(ctx context.Context, e *entry) (Activation, error) {
@@ -403,15 +466,20 @@ func (s *Supervisor) checkHealth(ctx context.Context, e *entry) {
 	}
 	// A health sample captured before a concurrent loss notification must not
 	// roll the counter backward or acknowledge a later gap.
-	if !health.CheckedAt.Before(e.status.LastLoss) {
+	if err == nil && !health.CheckedAt.Before(e.status.LastLoss) {
 		s.accountSensorLoss(e, health.SensorLoss, now)
 	}
-	e.status.LastCheck = health.CheckedAt
+	// A failed or invalid check disarms coverage without discarding the last
+	// successful sample timestamp or advancing it with an unusable response.
+	validTimestamp := !health.CheckedAt.IsZero() && now.Sub(health.CheckedAt) <= s.opts.StaleAfter && !health.CheckedAt.After(now.Add(time.Second))
+	if err == nil && validTimestamp && !health.CheckedAt.Before(e.status.LastCheck) {
+		e.status.LastCheck = health.CheckedAt
+	}
 	e.status.Healthy = health.Healthy && err == nil
 	e.status.State, e.status.Reason = "active", health.Reason
 	if err != nil {
 		e.status.Healthy, e.status.Reason = false, "source health failed: "+err.Error()
-	} else if health.CheckedAt.IsZero() || now.Sub(health.CheckedAt) > s.opts.StaleAfter || health.CheckedAt.After(now.Add(time.Second)) {
+	} else if !validTimestamp {
 		e.status.Healthy, e.status.Reason = false, "source health is stale or missing"
 	}
 	if e.gap {
@@ -517,15 +585,21 @@ func validateObservation(obs Observation) error {
 	if obs.Result != "attempted" && obs.Result != "denied" && obs.Result != "succeeded" && obs.Result != "observed" {
 		return errors.New("unknown operation result")
 	}
+	bytes := len(obs.Kind) + len(obs.SourceEventID) + len(obs.RawPath) + len(obs.Result)
 	for key, value := range obs.Payload {
 		if len(key) > 128 || len(value) > 4096 {
 			return errors.New("payload fields exceed limits")
 		}
+		bytes += len(key) + len(value)
 	}
 	for key := range obs.NamespaceIDs {
 		if len(key) > 128 {
 			return errors.New("namespace fields exceed limits")
 		}
+		bytes += len(key)
+	}
+	if bytes > MaxObservationEvidenceBytes {
+		return errors.New("summed observation evidence exceeds byte limit")
 	}
 	return nil
 }

@@ -512,12 +512,24 @@ exit channel can establish active coverage. Its context bounds attachment;
 the adapter owns subsequent workers and `Stop` must cancel and join them.
 Probe, attach, health and stop calls each have a ten-second context limit.
 Failed stop prevents a second attachment until the original worker can be
-joined. Operator `reprobe` performs a fresh stop/probe/attach cycle.
+joined. Operator `reprobe` performs a fresh stop/probe/attach cycle. The control
+handler waits at most four seconds (or the shorter request context) to leave
+time for a reply within the five-second socket deadline. A longer refresh
+returns `source_reprobe_pending` with current source status, while queued
+lifecycle work continues independently of the request. `sources[].reprobe`
+records the latest accepted refresh's `queued`, `running`, `completed` or
+`failed` state, request/start/completion timestamps and failure message.
+Check it with `sady status`; completion describes the lifecycle operation,
+and actual source availability/health still gates coverage. Each source permits
+one queued reprobe behind its active work; further requests return an explicit
+queue-busy error. Queued work receives a failed completion on shutdown.
 
 Health is checked every five seconds and expires after fifteen seconds, even
 between timer ticks. An idle event stream may remain healthy when explicit
 health checks succeed. Worker exit changes coverage independently of a slow
-health call; a late health result cannot rearm an exited source.
+health call; a late health result cannot rearm an exited source. Failed or
+invalid health checks disarm coverage while preserving the last valid
+`last_check` timestamp; a successful fresh sample can advance it again.
 
 Each adapter has a 128-observation ingress queue and the shared downstream
 queue also holds 128 observations. Emit never waits for consumers. Overflow,
@@ -528,6 +540,16 @@ resynchronization after the gap, or complete a fresh attachment. Cumulative
 loss counts remain visible after recovery; recovered current coverage does not
 prove the missing interval was observed. Old health samples cannot acknowledge
 newer loss, and callbacks from a previous attachment are rejected.
+
+Variable observation evidence strings are capped at 16 KiB in total: kind,
+result, raw path, native event ID, payload keys/values and namespace keys all
+count. Existing per-field limits and the 32-entry map caps also apply. Fixed
+numeric/time fields, bounded supervisor-generated provenance and Go map
+overhead are separate. At the default depth, each queue holds at most 2 MiB
+of logical evidence string bytes plus that bounded overhead; the maximum 32
+sources plus shared queue have a 66 MiB logical string budget. An oversized
+observation is rejected before queue cloning, increments rejected/loss counts
+and disarms coverage until verified resynchronization or fresh attachment.
 
 Status preserves poll and event mechanisms separately for each objective,
 including unhealthy or disagreeing alternatives. A successful poll never

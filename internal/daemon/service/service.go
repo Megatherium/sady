@@ -276,7 +276,14 @@ func (s *Service) Handle(ctx context.Context, peer protocol.Peer, req protocol.R
 			if len(req.Payload) != 0 {
 				return protocol.Failure("malformed_request", "reprobe takes no payload")
 			}
-			if err := s.sources.Reprobe(ctx); err != nil {
+			// Lifecycle work may outlast the reply. Leave a full second of the
+			// normal socket budget for status encoding and response delivery.
+			wait, cancel := context.WithTimeout(ctx, protocol.Deadline-time.Second)
+			defer cancel()
+			if err := s.sources.Reprobe(wait); err != nil {
+				if errors.Is(err, source.ErrReprobePending) {
+					return protocol.Response{Version: protocol.Version, Error: &protocol.Error{Code: "source_reprobe_pending", Message: err.Error()}, Data: s.status("", peer.UID)}
+				}
 				return protocol.Response{Version: protocol.Version, Error: &protocol.Error{Code: "source_reprobe_failed", Message: err.Error()}, Data: s.status("", peer.UID)}
 			}
 			return protocol.Response{Version: protocol.Version, Data: s.status("", peer.UID)}

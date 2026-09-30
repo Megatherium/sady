@@ -443,3 +443,211 @@ func TestInvalidObservationDisarmsSourceAndSnapshotsAreCopies(t *testing.T) {
 		t.Fatalf("invalid event did not degrade source: %+v", status)
 	}
 }
+
+func TestHealthTimeoutPreservesLastValidCheck(t *testing.T) {
+	f := fake("sensor", eventCapability(EventTime))
+	s := running(t, Options{HealthInterval: time.Hour, CallTimeout: time.Second}, f)
+	await(t, func() bool { return s.StatusFor("sensor").Healthy })
+	last := s.StatusFor("sensor").LastCheck
+	f.mu.Lock()
+	f.healthBlock = make(chan struct{})
+	f.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
+	defer cancel()
+	s.checkHealth(ctx, s.entries["sensor"])
+	status := s.StatusFor("sensor")
+	if status.Healthy || !status.LastCheck.Equal(last) || !strings.Contains(status.Reason, "health failed") {
+		t.Fatalf("failed check erased timestamp or retained coverage: %+v", status)
+	}
+	f.mu.Lock()
+	f.healthBlock = nil
+	f.mu.Unlock()
+	s.checkHealth(t.Context(), s.entries["sensor"])
+	if status := s.StatusFor("sensor"); !status.Healthy || status.LastCheck.Before(last) {
+		t.Fatal("valid check failed to recover/advance health")
+	}
+}
+
+func TestReprobeWaitExpiresButOutcomeRemainsVisible(t *testing.T) {
+	f := fake("sensor", eventCapability(EventTime))
+	s := running(t, Options{HealthInterval: time.Hour, CallTimeout: time.Second}, f)
+	await(t, func() bool { return s.StatusFor("sensor").Healthy })
+	block := make(chan struct{})
+	f.mu.Lock()
+	f.healthBlock = block
+	f.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if err := s.Reprobe(ctx); !errors.Is(err, ErrReprobePending) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("reprobe did not report bounded pending wait", err)
+	} else {
+		var wait *ReprobeWaitError
+		if !errors.As(err, &wait) || !wait.Pending {
+			t.Fatal("accepted timeout did not use consistent wait error", err)
+		}
+	}
+	progress := s.StatusFor("sensor").Reprobe
+	if progress == nil || progress.State != "running" || progress.RequestedAt.IsZero() || progress.StartedAt.IsZero() || !progress.CompletedAt.IsZero() {
+		t.Fatalf("pending work invisible: %+v", progress)
+	}
+	progress.State = "caller mutation"
+	if s.StatusFor("sensor").Reprobe.State != "running" {
+		t.Fatal("status exposed mutable reprobe progress")
+	}
+	close(block)
+	await(t, func() bool { return s.StatusFor("sensor").Reprobe.State == "completed" })
+	if status := s.StatusFor("sensor"); !status.Healthy || status.Reprobe.CompletedAt.IsZero() || status.Reprobe.Error != "" {
+		t.Fatalf("eventual outcome was hidden: %+v", status)
+	}
+	f.mu.Lock()
+	f.stopErr = errors.New("cannot stop original worker")
+	f.mu.Unlock()
+	if err := s.Reprobe(t.Context()); err == nil {
+		t.Fatal("failed reprobe hidden")
+	}
+	status := s.StatusFor("sensor")
+	if status.Reprobe.State != "failed" || status.Reprobe.CompletedAt.IsZero() || !strings.Contains(status.Reprobe.Error, "cannot stop") {
+		t.Fatal("failed outcome missing from status")
+	}
+	f.mu.Lock()
+	f.stopErr = nil
+	f.mu.Unlock()
+}
+
+func TestReprobeExpiryBeforeQueueingUsesWaitErrorWithoutClaimingPendingWork(t *testing.T) {
+	f := fake("sensor", eventCapability(EventTime))
+	s := running(t, Options{HealthInterval: time.Hour}, f)
+	await(t, func() bool { return s.StatusFor("sensor").Healthy })
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		var ctx context.Context
+		var cancel context.CancelFunc
+		if cause == context.Canceled {
+			ctx, cancel = context.WithCancel(t.Context())
+			cancel()
+		} else {
+			ctx, cancel = context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		}
+		err := s.Reprobe(ctx)
+		cancel()
+		var wait *ReprobeWaitError
+		if !errors.As(err, &wait) || wait.Pending || !errors.Is(err, cause) || errors.Is(err, ErrReprobePending) {
+			t.Fatalf("prequeue expiry used inconsistent or misleading error: %v", err)
+		}
+		if s.StatusFor("sensor").Reprobe != nil {
+			t.Fatal("expired request queued a refresh")
+		}
+	}
+}
+
+type shutdownBlockedSource struct {
+	*fakeSource
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (f *shutdownBlockedSource) Stop(ctx context.Context) error {
+	close(f.entered)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-f.release:
+		return f.fakeSource.Stop(ctx)
+	}
+}
+
+func TestReprobeCannotQueueAfterShutdownLatchWhileStopIsBlocked(t *testing.T) {
+	f := &shutdownBlockedSource{fakeSource: fake("sensor", eventCapability(EventTime)), entered: make(chan struct{}), release: make(chan struct{})}
+	s := New(Options{HealthInterval: time.Hour, CallTimeout: time.Second})
+	if err := s.Register(f); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		close(f.release)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	await(t, func() bool { return s.StatusFor("sensor").Healthy })
+	cancel()
+	select {
+	case <-f.entered:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not reach blocked stop")
+	}
+	// The supervisor is still running, but this source has latched shutdown.
+	// A live caller arriving here must be rejected rather than left queued.
+	wait, cancelWait := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancelWait()
+	err := s.Reprobe(wait)
+	if err == nil || !strings.Contains(err.Error(), "supervisor stopped") || errors.Is(err, ErrReprobePending) {
+		t.Fatal("shutdown latch allowed another request", err)
+	}
+	if len(s.entries["sensor"].reprobe) != 0 || s.StatusFor("sensor").Reprobe != nil {
+		t.Fatal("shutdown race left a queued reprobe status")
+	}
+}
+
+func TestQueuedReprobeGetsTerminalOutcomeOnShutdown(t *testing.T) {
+	f := fake("sensor", eventCapability(EventTime))
+	s := New(Options{HealthInterval: time.Hour, CallTimeout: time.Second})
+	if err := s.Register(f); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	await(t, func() bool { return s.StatusFor("sensor").Healthy })
+	f.mu.Lock()
+	f.healthBlock = make(chan struct{})
+	f.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		wait, cancelWait := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		err := s.Reprobe(wait)
+		cancelWait()
+		if !errors.Is(err, ErrReprobePending) {
+			t.Fatal("reprobe fixture did not remain pending", err)
+		}
+	}
+	if s.StatusFor("sensor").Reprobe.State != "queued" {
+		t.Fatal("latest queued request not visible")
+	}
+	// A further request must not wait for a full per-source reprobe queue.
+	if err := s.Reprobe(t.Context()); err == nil || !strings.Contains(err.Error(), "already has a queued") {
+		t.Fatal("reprobe queue did not bound retries", err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	status := s.StatusFor("sensor")
+	if status.Reprobe.State != "failed" || status.Reprobe.CompletedAt.IsZero() || status.Reprobe.Error == "" {
+		t.Fatal("shutdown left queued work without a terminal outcome")
+	}
+}
+
+func TestSummedEvidenceBoundCountsAllVariableFieldsAndDisarmsSource(t *testing.T) {
+	f := fake("sensor", eventCapability(EventTime))
+	s := running(t, Options{HealthInterval: time.Hour}, f)
+	await(t, func() bool { return s.StatusFor("sensor").Healthy })
+	obs := Observation{Kind: "event", Result: "observed", RawPath: strings.Repeat("p", 4096), SourceEventID: strings.Repeat("i", 4096), Payload: map[string]string{"a": strings.Repeat("x", 4096)}, NamespaceIDs: map[string]uint64{"mnt": 1, "net": 2}}
+	used := len(obs.Kind) + len(obs.Result) + len(obs.RawPath) + len(obs.SourceEventID) + 1 + 4096 + 6
+	obs.Payload["b"] = strings.Repeat("y", MaxObservationEvidenceBytes-used-1)
+	if !f.send(obs) {
+		t.Fatal("exact evidence byte bound was rejected")
+	}
+	if _, err := s.Next(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	obs.Payload["b"] += "z" // Every individual field still fits its own cap.
+	if f.send(obs) {
+		t.Fatal("aggregate byte overflow admitted")
+	}
+	if status := s.StatusFor("sensor"); status.Rejected != 1 || status.LossCount != 1 || status.Healthy || !strings.Contains(status.Reason, "byte limit") {
+		t.Fatalf("oversized observation did not preserve explicit loss: %+v", status)
+	}
+}

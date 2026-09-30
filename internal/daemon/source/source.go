@@ -113,24 +113,37 @@ type Observation struct {
 	Payload          map[string]string `json:"payload,omitempty"`
 }
 
+// MaxObservationEvidenceBytes bounds summed variable evidence strings; fixed
+// fields, normalized supervisor provenance and capped map overhead are separate.
+const MaxObservationEvidenceBytes = 16 << 10
+
+type ReprobeStatus struct {
+	State       string    `json:"state"` // queued, running, completed, failed
+	RequestedAt time.Time `json:"requested_at"`
+	StartedAt   time.Time `json:"started_at,omitempty"`
+	CompletedAt time.Time `json:"completed_at,omitempty"`
+	Error       string    `json:"error,omitempty"`
+}
+
 type Status struct {
-	Name           string       `json:"name"`
-	State          string       `json:"state"` // unprobed, absent, failed, active, degraded, stopped
-	Available      bool         `json:"available"`
-	Active         bool         `json:"active"`
-	Healthy        bool         `json:"healthy"`
-	Reason         string       `json:"reason,omitempty"`
-	Scope          Scope        `json:"scope"`
-	Capabilities   []Capability `json:"capabilities,omitempty"`
-	AttachEvidence string       `json:"attach_evidence,omitempty"`
-	Session        uint64       `json:"session"`
-	RunID          string       `json:"run_id"`
-	LossCount      uint64       `json:"loss_count"`
-	QueueDrops     uint64       `json:"queue_drops"`
-	SensorLoss     uint64       `json:"sensor_loss"`
-	Rejected       uint64       `json:"rejected"`
-	LastProbe      time.Time    `json:"last_probe,omitempty"`
-	LastCheck      time.Time    `json:"last_check,omitempty"`
-	LastEvent      time.Time    `json:"last_event,omitempty"`
-	LastLoss       time.Time    `json:"last_loss,omitempty"`
+	Name           string         `json:"name"`
+	State          string         `json:"state"` // unprobed, absent, failed, active, degraded, stopped
+	Available      bool           `json:"available"`
+	Active         bool           `json:"active"`
+	Healthy        bool           `json:"healthy"`
+	Reason         string         `json:"reason,omitempty"`
+	Scope          Scope          `json:"scope"`
+	Capabilities   []Capability   `json:"capabilities,omitempty"`
+	AttachEvidence string         `json:"attach_evidence,omitempty"`
+	Session        uint64         `json:"session"`
+	RunID          string         `json:"run_id"`
+	LossCount      uint64         `json:"loss_count"`
+	QueueDrops     uint64         `json:"queue_drops"`
+	SensorLoss     uint64         `json:"sensor_loss"`
+	Rejected       uint64         `json:"rejected"`
+	LastProbe      time.Time      `json:"last_probe,omitempty"`
+	LastCheck      time.Time      `json:"last_check,omitempty"`
+	LastEvent      time.Time      `json:"last_event,omitempty"`
+	LastLoss       time.Time      `json:"last_loss,omitempty"`
+	Reprobe        *ReprobeStatus `json:"reprobe,omitempty"`
 }
