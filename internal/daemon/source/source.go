@@ -95,20 +95,22 @@ type Observation struct {
 	Sequence    uint64 `json:"sequence"`
 	// A source.loss observation reports the session's cumulative sensor loss
 	// immediately; Health repeats the counter as a periodic backstop.
-	SensorLoss    uint64            `json:"sensor_loss,omitempty"`
-	SourceEventID string            `json:"source_event_id,omitempty"`
-	Kind          string            `json:"kind"`
-	SeenAt        time.Time         `json:"seen_at"`
-	SourceTime    time.Time         `json:"source_time,omitempty"`
-	PID           int               `json:"pid,omitempty"`
-	PIDStartTicks uint64            `json:"pid_start_ticks,omitempty"`
-	CgroupID      uint64            `json:"cgroup_id,omitempty"`
-	NamespaceIDs  map[string]uint64 `json:"namespace_ids,omitempty"`
-	Result        string            `json:"result"` // attempted, denied, succeeded, observed
-	RawPath       string            `json:"raw_path,omitempty"`
-	ObjectDevice  uint64            `json:"object_device,omitempty"`
-	ObjectInode   uint64            `json:"object_inode,omitempty"`
-	Payload       map[string]string `json:"payload,omitempty"`
+	SensorLoss       uint64            `json:"sensor_loss,omitempty"`
+	SourceEventID    string            `json:"source_event_id,omitempty"`
+	Kind             string            `json:"kind"`
+	SeenAt           time.Time         `json:"seen_at"`
+	SourceTime       time.Time         `json:"source_time,omitempty"`
+	PID              int               `json:"pid,omitempty"`
+	PIDStartTicks    uint64            `json:"pid_start_ticks,omitempty"`
+	ParentPID        int               `json:"parent_pid,omitempty"`
+	ParentStartTicks uint64            `json:"parent_start_ticks,omitempty"`
+	CgroupID         uint64            `json:"cgroup_id,omitempty"`
+	NamespaceIDs     map[string]uint64 `json:"namespace_ids,omitempty"`
+	Result           string            `json:"result"` // attempted, denied, succeeded, observed
+	RawPath          string            `json:"raw_path,omitempty"`
+	ObjectDevice     uint64            `json:"object_device,omitempty"`
+	ObjectInode      uint64            `json:"object_inode,omitempty"`
+	Payload          map[string]string `json:"payload,omitempty"`
 }
 
 type Status struct {

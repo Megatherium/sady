@@ -50,6 +50,11 @@ Snapshot polling checks live cgroup tasks (including threads) and verifiable
 live descendants by host PID and start time. Each target reports scan counts,
 unreadable tasks, timeout and last success. Its durable mount/UID baseline is
 explicitly a post-start observation; it cannot prove earlier containment.
+The daemon consumes raw source observations through a PID/start-time graph.
+It reports matched, ambiguous or unknown attribution, tracks known tasks that
+leave a target cgroup, and exposes recent host alerts to root through status.
+The graph rebuilds from fresh proc evidence after restart; UID or ancestry
+alone cannot assign an event to a target.
 Event sensors and remote delivery are still pending, so requirements for those
 sources remain unmet. Continuous pre-execution coverage is always refused
 until a tested launch hook exists. Managed launches no longer use `--replace`;
@@ -124,6 +129,7 @@ internal/verify          the checks and the host prober
 internal/hostproc        /proc reads: namespaces, credentials, mount table
 internal/report          severity -> log level, dedup, exit codes, rendering
 internal/monitor         the supervision loop
+internal/daemon/identity host task graph and independent observation attribution
 integration              tests that use a real podman
 ```
 

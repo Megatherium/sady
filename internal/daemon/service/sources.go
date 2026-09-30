@@ -31,6 +31,11 @@ func newSources(c config.Config) *source.Supervisor {
 }
 
 func (s *Service) evaluate(r spec.DaemonRequirements, bindingReady bool, bindingReason string, target source.Target) ([]Requirement, []string) {
+	if target.Ref != "" {
+		target.AttributionReady = s.identities.Ready(target.Ref)
+	} else {
+		target.AttributionReady = s.identities.StoreReady(target.StoreID)
+	}
 	return evaluateCoverage(r, bindingReady, bindingReason, s.sources.Coverage(target))
 }
 

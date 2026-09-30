@@ -1,0 +1,85 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"time"
+
+	"github.com/sloth/sady/internal/daemon/identity"
+	"github.com/sloth/sady/internal/hostproc"
+	"github.com/sloth/sady/internal/verify"
+)
+
+type identityScan struct {
+	snapshot identity.Snapshot
+	roots    []identity.Root
+}
+
+const identityCensusInterval = 3 * time.Second
+
+func (s *Service) queueIdentityCensus(c *verify.ProcCensus) {
+	scan := identityScan{snapshot: identity.Snapshot{StartedAt: c.StartedAt, CapturedAt: c.CapturedAt, ValidUntil: c.ValidUntil, Processes: c.Processes(), Reason: c.Reason, Complete: c.Reason == "" && c.Unreadable == 0 && !c.TimedOut}}
+	s.mu.Lock()
+	for key, target := range s.targets {
+		if target.Phase != "monitoring" {
+			continue
+		}
+		init := hostproc.Identity{PID: target.InitPID}
+		if slot := s.polls[key]; slot != nil {
+			init = slot.durable.Init
+		}
+		scan.roots = append(scan.roots, identity.Root{Ref: target.Key.String(), StoreID: target.Key.StoreID, BootID: target.Key.BootID, Init: init, CgroupPath: target.CgroupPath})
+	}
+	s.lastIdentityCensus = time.Now()
+	s.mu.Unlock()
+	// One latest pending reconciliation, never a host-census backlog. Target
+	// field scans start immediately and do not wait for graph reconciliation.
+	select {
+	case s.identityScans <- scan:
+	default:
+		select {
+		case <-s.identityScans:
+		default:
+		}
+		select {
+		case s.identityScans <- scan:
+		default:
+		}
+	}
+}
+func (s *Service) reconcileIdentities(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case scan := <-s.identityScans:
+			s.identities.Reconcile(ctx, scan.snapshot, scan.roots)
+		}
+	}
+}
+func (s *Service) consumeObservations(ctx context.Context) {
+	s.identities.SetRunning(true)
+	defer s.identities.SetRunning(false)
+	logs := newObservationLogger(slog.Default())
+	defer logs.flush(context.WithoutCancel(ctx))
+	wait, cancelWait := context.WithTimeout(ctx, time.Second)
+	defer cancelWait()
+	for {
+		obs, err := s.sources.Next(wait)
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			logs.flushDue(ctx, time.Now())
+			cancelWait()
+			wait, cancelWait = context.WithTimeout(ctx, time.Second)
+			continue
+		}
+		if err != nil {
+			cancelWait()
+			return
+		}
+		call, cancel := context.WithTimeout(ctx, verify.ScanTimeout)
+		attribution := s.identities.Handle(call, obs)
+		cancel()
+		logs.record(ctx, obs, attribution, time.Now())
+	}
+}

@@ -120,14 +120,19 @@ func (s *Service) dispatchPollBatch(ctx context.Context, jobs chan<- pollJob, av
 		cursor = (cursor + 1) % len(keys)
 	}
 	s.mu.Unlock()
-	if len(batch) == 0 {
+	s.mu.Lock()
+	refreshIdentity := s.identities.Status().Running && time.Since(s.lastIdentityCensus) >= identityCensusInterval
+	s.mu.Unlock()
+	if len(batch) == 0 && !refreshIdentity {
 		return cursor
 	}
 	v := s.verifier
 	if p, ok := v.Prober.(verify.CensusProber); ok {
 		// The full host census has its own bounded budget, outside both the
 		// registry lock and each target's field-reading budget.
-		v = v.WithProber(p.WithCensus(p.CaptureCensus(ctx)))
+		census := p.CaptureCensus(ctx)
+		v = v.WithProber(p.WithCensus(census))
+		s.queueIdentityCensus(census)
 	}
 	for i, job := range batch {
 		job.verifier = v

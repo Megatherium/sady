@@ -38,6 +38,16 @@ type ProcCensus struct {
 	cgroups    map[string]*cgroupIndex
 }
 
+// Processes returns detached hints for independent identity reconciliation.
+// These are census-time candidates, not proof of current task membership.
+func (c *ProcCensus) Processes() []hostproc.Process {
+	out := make([]hostproc.Process, 0, len(c.tasks))
+	for _, task := range c.tasks {
+		out = append(out, hostproc.Process{Identity: task.id, Cgroup: task.cgroup})
+	}
+	return out
+}
+
 // CensusProber lets a host scheduler capture once and hand the same immutable
 // snapshot to all target workers dispatched in its tick.
 type CensusProber interface {

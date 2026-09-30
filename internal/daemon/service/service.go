@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/sloth/sady/internal/daemon/config"
+	"github.com/sloth/sady/internal/daemon/identity"
 	"github.com/sloth/sady/internal/daemon/protocol"
 	"github.com/sloth/sady/internal/daemon/source"
 	"github.com/sloth/sady/internal/daemon/store"
@@ -115,11 +116,14 @@ type BoundTarget struct {
 
 type TargetStatus struct {
 	BoundTarget
-	Coverage []source.Coverage `json:"coverage"`
-	Snapshot *PollStatus       `json:"snapshot,omitempty"`
+	Coverage    []source.Coverage     `json:"coverage"`
+	Snapshot    *PollStatus           `json:"snapshot,omitempty"`
+	Attribution identity.TargetHealth `json:"attribution"`
 }
 
 type Status struct {
+	Attribution     identity.Health  `json:"attribution"`
+	HostAlerts      []identity.Alert `json:"host_alerts,omitempty"`
 	StoreID         string           `json:"store_id,omitempty"`
 	Binding         string           `json:"binding"`
 	Coverage        []Requirement    `json:"coverage"`
@@ -176,6 +180,9 @@ type Service struct {
 	polls              map[string]*pollSlot
 	verifier           *verify.Verifier
 	pollRunning        bool
+	identities         *identity.Tracker
+	lastIdentityCensus time.Time
+	identityScans      chan identityScan
 }
 
 func New(c config.Config) *Service {
@@ -199,6 +206,8 @@ func newWithInventories(c config.Config, inventories map[string]engine.Inventory
 	}
 	s := &Service{Config: c, prepared: make(map[string]prepared), bindingAttempts: make(map[string]bindingAttempt), targets: make(map[string]BoundTarget), incidents: make(map[string]Incident), inventories: inventories, reconcileLocks: locks, pendingRemovals: make(map[string]map[string]struct{}), lastEventReconcile: make(map[string]time.Time), bootID: string(bytes.TrimSpace(bootID)), storeTimeout: timeout, prepareTTL: defaultPrepareTTL, compactAtBytes: compactGrowthBytes, policies: make(map[string]*spec.Spec), polls: make(map[string]*pollSlot), verifier: verify.New()}
 	s.sources = newSources(c)
+	s.identities = identity.New(s.bootID, nil, nil)
+	s.identityScans = make(chan identityScan, 1)
 	if err := s.sources.Register(&pollSource{service: s}); err != nil {
 		panic(err)
 	}
@@ -518,13 +527,17 @@ func hexID(id string, size int) bool {
 }
 
 func (s *Service) coverage(storeID string, statuses []source.Status) []Requirement {
-	checks, _ := evaluateCoverage(spec.DaemonRequirements{Required: true, EventTime: true, CanaryAttribution: true, RemoteDelivery: true, ContinuousEvents: true}, false, "binding is evaluated per configured store", source.CoverageFor(statuses, source.Target{StoreID: storeID}))
+	checks, _ := evaluateCoverage(spec.DaemonRequirements{Required: true, EventTime: true, CanaryAttribution: true, RemoteDelivery: true, ContinuousEvents: true}, false, "binding is evaluated per configured store", source.CoverageFor(statuses, source.Target{StoreID: storeID, AttributionReady: s.identities.StoreReady(storeID)}))
 	return checks
 }
 
 func (s *Service) status(storeID string, uid uint32) Status {
 	statuses := s.sources.Status()
 	result := Status{StoreID: storeID, Binding: "no active bound target", Coverage: s.coverage(storeID, statuses), RecoveryWarning: s.recoveryWarning, Journal: s.journalHealth(), Sources: statuses}
+	result.Attribution = s.identities.Status()
+	if uid == 0 {
+		result.HostAlerts = s.identities.Alerts()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, target := range s.targets {
@@ -536,10 +549,11 @@ func (s *Service) status(storeID string, uid uint32) Status {
 			continue
 		}
 		target.TargetRef = target.Key.String()
-		coverage := source.CoverageFor(statuses, source.Target{Ref: target.TargetRef, StoreID: target.Key.StoreID})
+		attribution := s.identities.TargetStatus(target.TargetRef)
+		coverage := source.CoverageFor(statuses, source.Target{Ref: target.TargetRef, StoreID: target.Key.StoreID, AttributionReady: attribution.Ready && target.Phase == "monitoring"})
 		snapshot := s.pollStatusLocked(target, time.Now())
 		applyPollCoverage(coverage, snapshot, target.Phase == "monitoring" && s.pollRunning)
-		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage, Snapshot: snapshot})
+		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage, Snapshot: snapshot, Attribution: attribution})
 		if target.Phase == "monitoring" {
 			result.Binding = "active"
 			result.Coverage[0].Met = true
@@ -688,6 +702,10 @@ func (s *Service) observeEvent(ctx context.Context, storeID string, event engine
 // Run keeps bound targets under independent reconciliation after client exit.
 func (s *Service) Run(ctx context.Context) {
 	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() { defer workers.Done(); s.consumeObservations(ctx) }()
+	workers.Add(1)
+	go func() { defer workers.Done(); s.reconcileIdentities(ctx) }()
 	workers.Add(1)
 	go func() {
 		defer workers.Done()

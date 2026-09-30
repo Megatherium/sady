@@ -525,8 +525,10 @@ newer loss, and callbacks from a previous attachment are rejected.
 Status preserves poll and event mechanisms separately for each objective,
 including unhealthy or disagreeing alternatives. A successful poll never
 satisfies an event-time requirement. Scope must include the target store and
-process/object event coverage requires independent attribution. That identity
-layer is a later task, so Podman binding leaves event attribution unavailable.
+process/object event coverage requires a running observation consumer and a
+fresh, complete independently reconciled identity graph for the target/store.
+Podman binding alone does not establish attribution readiness. Built-in event
+adapters remain unavailable, so their event requirements are still unmet.
 Poll coverage instead requires a fresh, complete target scan with PID/start-time
 checks and live membership evidence. Prepare checks live coverage and strict bind rechecks it after
 launch. Findings and action decisions remain separate from source health.
@@ -555,6 +557,8 @@ type Observation struct {
     SeenAt, SourceTime time.Time
     PID int // zero when unavailable
     PIDStartTicks, CgroupID uint64 // zero when unavailable
+    ParentPID int // optional fork evidence, independently corroborated
+    ParentStartTicks uint64
     NamespaceIDs map[string]uint64
     Result string // attempted, denied, succeeded, or observed state
     RawPath string
@@ -563,9 +567,12 @@ type Observation struct {
 }
 
 type Attribution struct {
-    Target *TargetKey
+    TargetRef, StoreID string // only set for an unambiguous match
     Confidence string // matched, ambiguous, unknown
+    Candidates []string // bounded alternatives, never action authority
+    CandidateCount int
     Evidence []string
+    Migrated bool
 }
 ```
 
@@ -630,7 +637,8 @@ coalesces overdue passes in a scheduler that rotates targets every 250 ms.
 Each tick that reserves workers captures one immutable proc census for that
 batch. Identities, cgroups, child links and a sorted cgroup path index are
 shared across its target scans; each target reads only its candidate tasks.
-Ticks with no eligible targets or worker capacity do not census the host.
+The identity consumer also requests a shared census every three seconds as a
+backstop when no target batch is due, including before the first registration.
 Capture has a separate three-second budget. A census expires three seconds
 after completion (at most six seconds from the start of a bounded capture).
 Both scan entry and completion check expiry; an expired census discards task
@@ -651,9 +659,10 @@ parent relationships whose PID/start ticks are rechecked around observation.
 Task PID/start ticks and cgroup are checked before and after field reads; an
 unstable task is unreadable and its facts are discarded. Namespace comparisons,
 credentials, UID mapping and mount drift checks run for every observed task.
-The scope is a live snapshot, not an event attribution graph: reparented tasks
-outside the cgroup and short-lived crossings may be missed. Historical lineage
-and migrated thread attribution remain part of the process identity task.
+These checks cover a live snapshot. The separate identity graph retains known
+PID/start-time identities after reparenting or cgroup migration; a migrated task
+is ambiguous and potentially uncontained. A task that exits or crosses a
+boundary before either a scan or corroborated event observes it can be missed.
 
 `status.targets[].snapshot` reports task count, attributable unreadable count,
 unreadable census entries, census start/capture/expiry timestamps and reason,
@@ -673,6 +682,88 @@ escape. Setting `monitor.action_severity: high` with a breach action includes
 this finding and can terminate that workload. The default Critical threshold
 does not act on mapping drift alone. Lineage walks have a census-sized hop
 limit even if PPID hints form a cycle.
+
+### Implemented observation attribution
+
+`internal/daemon/identity` consumes the supervisor's raw observations without
+an action API. It independently reads host PID/start ticks, cgroup membership
+and namespace inodes, checking identity and membership around those reads.
+Validated init roots use the journaled PID/start-time anchor, host boot ID and
+bound cgroup path. Cgroup v2 membership can match a target; shared or overlapping
+target groups, v1 cross-hierarchy membership and a known task leaving its group
+are ambiguous. A host-root cgroup cannot establish target coverage. A cgroup
+path, namespace, UID, audit `auid` or parent relationship alone cannot match.
+Supplied cgroup IDs and namespace IDs must agree with measured host objects;
+event adapters must validate their cgroup-ID semantics before claiming coverage.
+
+Fork claims require the independently read current parent identity and matching
+target membership. Exec refreshes verified facts; exit retains an exact known
+identity for up to thirty seconds. Unobserved rapid exits stay unknown. PID
+reuse rejects current attribution to the old identity; bounded historical
+events require an explicit event timestamp. Dropped fork events can be repaired
+by a later census, but the graph does not reconstruct an unobserved lifetime.
+
+Graph reconciliation runs alongside target field scans with a separate
+three-second cooperative budget. Its queue retains only the latest pending
+shared census. Coverage requires a complete, fresh census and independently
+verified roots; graph freshness expires ten seconds after census capture.
+Source loss clears readiness, and a census begun before that loss cannot
+restore it. Source health still requires its own verified recovery. On daemon
+restart the in-memory graph and history start empty, while durable target
+anchors survive. Client disconnect does not reset daemon tracking.
+
+The graph bounds retained identities at 32,768 and roots at 256. Attribution
+summaries retain at most eight candidate references with the full candidate
+count. Unknown raw observations are revisited for up to thirty seconds, with
+limits of 128 records and 1 MiB of evidence. Status reports graph health and
+per-target readiness/potentially uncontained task counts; only root receives
+the latest 128 host observation summaries. Operation evidence and migration
+records retain full raw provenance and attribution in local logs. Routine
+fork/exec/exit logs are sampled as described below. Durable remote delivery and event correlation rules are
+later tasks; unknown observations remain host alerts, never invented target
+events or containment decisions.
+
+### Attribution burst limits
+
+The serial consumer preserves lifecycle ordering and amortizes parent reads
+across fork bursts. Independently measured facts for a host PID/start-time
+pair expire after 100 ms; hits never renew that expiry and always recheck the
+live PID/start time and parent PID. Generic `operation` observations can reuse
+facts only when a supplied cgroup ID agrees with the measured object. Missing
+IDs, contradictory cgroup/namespace evidence and all task/boundary transitions
+force full reads. New fork children are always independently read; the parent
+uses the same bounded cache. Facts that expire before attribution is committed
+are refreshed once outside the graph lock; continued stalls remain unknown.
+Attribution includes `facts_at` and `facts_valid_until`, and
+status exposes cache hit/miss counts. An unreported membership/namespace change
+can remain unseen within this 100 ms sampling interval; cached facts grant no
+containment authority.
+
+Full graph pruning runs at most once a second; expiry checks at attribution
+and unknown-event retry remain exact. Alert insertion and replacement use a
+bounded indexed ring. Root status copies only its latest 128 detached summaries
+and never scans the process graph to collect alerts.
+
+Each source/session logs up to twenty detailed routine lifecycle observations
+per one-second window. Summaries include source/run/session, first/last ingress
+IDs and sequences, receive timestamps, total suppressed count and confidence
+counts. Uncertain lifecycle summaries are warnings. Summaries flush during
+idle periods or shutdown; source changes cannot merge sessions. All observations
+still reach attribution before logging, and full operation/object evidence and
+migration records remain unsampled. Future finding correlation and evidence
+delivery must consume observations directly, independent of log sampling.
+
+The synthetic regression target is 5,000 distinct fork observations/sec for
+two seconds (10,000 new task identities), with the default 128-slot ingress and
+128-slot downstream queues. The fixture adds a 15 us namespace-read cost and
+a slow log handler; it asserts no ingress drops, healthy scoped coverage,
+amortized parent reads and complete sampled/summary accounting. On a Ryzen 7
+PRO 5850U it processes approximately 5,000 events/sec with 21 full parent reads
+and 40 detailed lifecycle samples; the same burst passes race instrumentation.
+This measures consumer throughput rather than real kernel attachment or loss
+behavior. `sady-32z0` remains held until these fixes land and still requires a
+burst-scale test with its actual adapter. Beyond the bounded capacity, source
+overflow and identity/history limits remain explicit loss/degraded states.
 
 ### Durability, coverage and decisions
 

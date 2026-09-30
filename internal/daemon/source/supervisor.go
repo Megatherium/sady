@@ -497,7 +497,7 @@ func validateProbe(probe Probe) error {
 }
 
 func validateObservation(obs Observation) error {
-	if obs.Kind == "" || len(obs.Kind) > 128 || len(obs.SourceEventID) > 4096 || len(obs.RawPath) > 4096 || obs.PID < 0 || len(obs.Payload) > 32 || len(obs.NamespaceIDs) > 32 {
+	if obs.Kind == "" || len(obs.Kind) > 128 || len(obs.SourceEventID) > 4096 || len(obs.RawPath) > 4096 || obs.PID < 0 || obs.ParentPID < 0 || len(obs.Payload) > 32 || len(obs.NamespaceIDs) > 32 {
 		return errors.New("observation fields exceed limits or omit kind")
 	}
 	if obs.Result != "attempted" && obs.Result != "denied" && obs.Result != "succeeded" && obs.Result != "observed" {
