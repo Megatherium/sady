@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sloth/sady/internal/daemon/collector"
 	"github.com/sloth/sady/internal/daemon/config"
 	ruleeval "github.com/sloth/sady/internal/daemon/evaluate"
 	"github.com/sloth/sady/internal/daemon/identity"
@@ -136,6 +137,7 @@ type Status struct {
 	RecoveryWarning string           `json:"recovery_warning,omitempty"`
 	Journal         JournalHealth    `json:"journal"`
 	Sources         []source.Status  `json:"sources"`
+	Collector       collector.Status `json:"collector"`
 }
 
 type BindingFailure struct {
@@ -192,6 +194,8 @@ type Service struct {
 	hostReferenceUntil time.Time
 	readHostNamespaces func(int) (map[string]string, error)
 	candidateLatches   map[string]string
+	outbox             *collector.Outbox
+	sender             *collector.Sender
 }
 
 func New(c config.Config) *Service {
@@ -221,6 +225,11 @@ func newWithInventories(c config.Config, inventories map[string]engine.Inventory
 	s.candidateLatches = map[string]string{}
 	s.readHostNamespaces = (hostproc.Reader{}).Namespaces
 	s.refreshHostNamespaceReference(time.Now())
+	if c.Collector.URL != "" {
+		if err := s.sources.Register(&collectorSource{s: s}); err != nil {
+			panic(err)
+		}
+	}
 	if err := s.sources.Register(&pollSource{service: s}); err != nil {
 		panic(err)
 	}
@@ -545,9 +554,12 @@ func (s *Service) coverage(storeID string, statuses []source.Status) []Requireme
 }
 
 func (s *Service) status(storeID string, uid uint32) Status {
-	statuses := s.sources.Status()
+	statuses := s.sourceStatuses()
 	result := Status{StoreID: storeID, Binding: "no active bound target", Coverage: s.coverage(storeID, statuses), RecoveryWarning: s.recoveryWarning, Journal: s.journalHealth(), Sources: statuses}
 	result.Attribution = s.identities.Status()
+	if s.outbox != nil {
+		result.Collector = s.outbox.Status()
+	}
 	if uid == 0 {
 		result.HostAlerts = s.identities.Alerts()
 	}

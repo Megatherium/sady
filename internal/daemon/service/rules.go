@@ -74,6 +74,7 @@ func (s *Service) reduceSnapshot(ctx context.Context, target BoundTarget, policy
 }
 func (s *Service) publishEvaluation(ctx context.Context, result ruleeval.Result) {
 	for _, f := range result.Findings {
+		s.queueCollector("finding", f)
 		level := slog.LevelWarn
 		if f.Finding.Severity == finding.Critical {
 			level = slog.LevelError
@@ -137,7 +138,7 @@ func (s *Service) recordCandidate(candidate ruleeval.Candidate) error {
 
 func (s *Service) refreshRuleCoverage(ctx context.Context) {
 	s.refreshHostNamespaceReference(time.Now())
-	statuses := s.sources.Status()
+	statuses := s.sourceStatuses()
 	type entry struct {
 		target ruleeval.Target
 		scan   bool

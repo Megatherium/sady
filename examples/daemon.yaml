@@ -19,7 +19,9 @@ canary:
   enabled: true
   paths: [/root, /etc, /var/lib]
 collector:
-  url: ""
+  url: "" # Set an HTTPS receipt endpoint to enable delivery.
+  token_file: "" # Private daemon-owned file; at least 32 non-whitespace characters.
+  ca_file: "" # Optional PEM roots; empty uses the system trust store.
   heartbeat: 10s
   max_spool_bytes: 1073741824
 interdict:

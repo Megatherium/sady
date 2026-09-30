@@ -24,9 +24,6 @@ func newSources(c config.Config) *source.Supervisor {
 	if c.Sources.NftManage {
 		register("network", source.Capability{Objective: source.Egress, Mode: source.Event, NeedsAttribution: true})
 	}
-	if c.Collector.URL != "" {
-		register("collector", source.Capability{Objective: source.RemoteDelivery, Mode: source.Delivery})
-	}
 	return s
 }
 
@@ -36,7 +33,28 @@ func (s *Service) evaluate(r spec.DaemonRequirements, bindingReady bool, binding
 	} else {
 		target.AttributionReady = s.identities.StoreReady(target.StoreID)
 	}
-	return evaluateCoverage(r, bindingReady, bindingReason, s.sources.Coverage(target))
+	return evaluateCoverage(r, bindingReady, bindingReason, source.CoverageFor(s.sourceStatuses(), target))
+}
+
+// Remote heartbeat expiry, spool exhaustion and writer faults disarm coverage
+// immediately instead of waiting for the supervisor's next health poll.
+func (s *Service) sourceStatuses() []source.Status {
+	statuses := s.sources.Status()
+	if s.outbox == nil {
+		return statuses
+	}
+	health := s.outbox.Status()
+	if health.Healthy {
+		return statuses
+	}
+	for i := range statuses {
+		if statuses[i].Name == "collector" {
+			statuses[i].Healthy = false
+			statuses[i].State = "degraded"
+			statuses[i].Reason = "fresh acknowledged heartbeat and healthy durable spool required"
+		}
+	}
+	return statuses
 }
 
 func evaluateCoverage(r spec.DaemonRequirements, bindingReady bool, bindingReason string, coverage []source.Coverage) ([]Requirement, []string) {

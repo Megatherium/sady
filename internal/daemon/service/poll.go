@@ -21,8 +21,8 @@ const pollWorkers = 4
 const pollScheduleInterval = 250 * time.Millisecond
 
 // PollStatus exposes health without putting an unbounded finding set into the
-// control socket. Findings are emitted to the daemon's structured log; the
-// future collector consumes the same reports. This worker never acts.
+// control socket. Findings are emitted to the daemon's structured log and
+// configured collector. This worker never acts.
 type PollStatus struct {
 	At       time.Time    `json:"at"`
 	Scan     finding.Scan `json:"scan"`
@@ -223,6 +223,10 @@ func (s *Service) pollTarget(ctx context.Context, job pollJob) {
 		rep.Scan.Reason = stats.Reason
 	}
 	s.reduceSnapshot(ctx, target, &job.policy, rep)
+	s.queueCollector("snapshot", struct {
+		TargetRef string         `json:"target_ref"`
+		Report    finding.Report `json:"report"`
+	}{target.Key.String(), rep})
 	// Logging is independent of any containment action authority. No Engine
 	// action API is reachable from polling.
 	if target.Phase == "monitoring" && stats.Reason == "" {

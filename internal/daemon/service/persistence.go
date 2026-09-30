@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -132,6 +133,10 @@ func openWithInventories(c config.Config, inventories map[string]engine.Inventor
 		_ = j.Close()
 		return nil, err
 	}
+	if err := s.openCollector(); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("open collector: %w", err)
+	}
 	var workers sync.WaitGroup
 	for _, configured := range c.Stores {
 		// An unavailable store leaves recovered targets uncertain; the periodic
@@ -144,21 +149,25 @@ func openWithInventories(c config.Config, inventories map[string]engine.Inventor
 	}
 	workers.Wait()
 	if err := j.Err(); err != nil {
-		_ = j.Close()
+		_ = s.Close()
 		return nil, fmt.Errorf("persist startup reconciliation: %w", err)
 	}
 	if err := s.CompactIfNeeded(); err != nil {
-		_ = j.Close()
+		_ = s.Close()
 		return nil, fmt.Errorf("compact recovered state: %w", err)
 	}
 	return s, nil
 }
 
 func (s *Service) Close() error {
-	if s.journal == nil {
-		return nil
+	var errs []error
+	if s.outbox != nil {
+		errs = append(errs, s.outbox.Close())
 	}
-	return s.journal.Close()
+	if s.journal != nil {
+		errs = append(errs, s.journal.Close())
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Service) persist(kind string, value any) error {
@@ -168,7 +177,15 @@ func (s *Service) persist(kind string, value any) error {
 	if target, ok := value.(BoundTarget); ok && kind == "target" {
 		value = targetRecord{BoundTarget: target, Policy: s.policies[target.Key.StoreID+":"+target.Key.ContainerID]}
 	}
-	return s.journal.Append(kind, value)
+	if err := s.journal.Append(kind, value); err != nil {
+		return err
+	}
+	// Local fsync gates decisions; a bounded remote spool cannot block
+	// containment. Its status and durable loss report expose rejected evidence.
+	if s.outbox != nil {
+		_ = s.outbox.Append("registry."+kind, value)
+	}
+	return nil
 }
 
 // CompactIfNeeded retains a complete state snapshot after another 8 MiB of

@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"time"
 
+	ruleeval "github.com/sloth/sady/internal/daemon/evaluate"
 	"github.com/sloth/sady/internal/daemon/identity"
+	"github.com/sloth/sady/internal/daemon/source"
 	"github.com/sloth/sady/internal/hostproc"
 	"github.com/sloth/sady/internal/verify"
 )
@@ -81,6 +83,12 @@ func (s *Service) consumeObservations(ctx context.Context) {
 		attribution := s.identities.Handle(call, obs)
 		cancel()
 		s.reduceObservation(ctx, obs, attribution)
+		if !ruleeval.IsLifecycle(obs.Kind) || attribution.Confidence != "matched" || attribution.Migrated {
+			s.queueCollector("observation", struct {
+				Observation source.Observation   `json:"observation"`
+				Attribution identity.Attribution `json:"attribution"`
+			}{obs, attribution})
+		}
 		logs.record(ctx, obs, attribution, time.Now())
 	}
 }

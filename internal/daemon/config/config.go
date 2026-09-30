@@ -4,9 +4,11 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sloth/sady/internal/spec"
 	"gopkg.in/yaml.v3"
@@ -54,6 +56,8 @@ type Canary struct {
 
 type Collector struct {
 	URL           string        `yaml:"url"`
+	TokenFile     string        `yaml:"token_file,omitempty"`
+	CAFile        string        `yaml:"ca_file,omitempty"`
 	Heartbeat     spec.Duration `yaml:"heartbeat"`
 	MaxSpoolBytes int64         `yaml:"max_spool_bytes"`
 }
@@ -142,8 +146,23 @@ func (c Config) Validate() error {
 			errs = append(errs, fmt.Errorf("canary path %q must be clean and absolute", path))
 		}
 	}
-	if c.Collector.URL != "" && !strings.HasPrefix(c.Collector.URL, "https://") {
-		errs = append(errs, errors.New("collector.url must use https"))
+	if c.Collector.URL != "" {
+		u, err := url.Parse(c.Collector.URL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+			errs = append(errs, errors.New("collector.url must be an https endpoint without credentials or fragment"))
+		}
+		if !filepath.IsAbs(c.Collector.TokenFile) || filepath.Clean(c.Collector.TokenFile) != c.Collector.TokenFile {
+			errs = append(errs, errors.New("collector.token_file must be a clean absolute path when configured"))
+		}
+		if c.Collector.MaxSpoolBytes < 64<<10 {
+			errs = append(errs, errors.New("collector.max_spool_bytes must be at least 65536 when configured"))
+		}
+		if c.Collector.Heartbeat.Duration < time.Second {
+			errs = append(errs, errors.New("collector.heartbeat must be at least one second"))
+		}
+	}
+	if c.Collector.CAFile != "" && (!filepath.IsAbs(c.Collector.CAFile) || filepath.Clean(c.Collector.CAFile) != c.Collector.CAFile) {
+		errs = append(errs, errors.New("collector.ca_file must be a clean absolute path"))
 	}
 	if c.Collector.Heartbeat.Duration < 0 || (c.Collector.URL != "" && c.Collector.Heartbeat.Duration <= 0) {
 		errs = append(errs, errors.New("collector.heartbeat must be positive when a collector is configured"))

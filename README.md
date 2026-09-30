@@ -59,8 +59,13 @@ The rule evaluator joins bounded snapshot/event evidence, reports coverage
 gaps, and journals observe-only incident candidates for verified host namespace
 entry. Canary rules require independent host-only object proof from a future
 adapter. Status includes recent finding summaries and candidate rule/evidence IDs.
-Event sensors and remote delivery are still pending, so requirements for those
-sources remain unmet. Continuous pre-execution coverage is always refused
+Configured remote delivery uses an authenticated HTTPS collector, durable
+ordered replay and acknowledged source-health heartbeats. Status reports its
+backlog, spool exhaustion and evidence losses. The independent collector
+component persists receipts and detects missed heartbeats; see
+[the delivery contract](docs/daemon.md#implemented-collector-delivery).
+Event sensors are still pending, so requirements for those sources remain
+unmet. Continuous pre-execution coverage is always refused
 until a tested launch hook exists. Managed launches no longer use `--replace`;
 an existing name must be resolved explicitly.
 Until verified daemon interdiction is implemented, `sady run` still performs
@@ -90,7 +95,8 @@ writable surface is never implicit:
 ```
 
 `--format json` emits one JSON document per verification pass (newline
-delimited), which is what a remote collector should consume.
+delimited) for report ingestion. Daemon delivery uses the authenticated receipt
+contract linked above.
 
 ## Checks
 

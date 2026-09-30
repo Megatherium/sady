@@ -153,6 +153,16 @@ func Open(dir string) (*Journal, Recovery, error) {
 // Append syncs each state transition before its caller publishes the result.
 // After any write or sync failure the writer stops; a restart must inspect it.
 func (j *Journal) Append(kind string, value any) error {
+	record, err := NewRecord(kind, value)
+	if err != nil {
+		return err
+	}
+	return j.AppendBatch([]Record{record})
+}
+
+// AppendBatch syncs complete frames together. Callers publish no member until
+// it succeeds; replay can recover a complete prefix after interruption.
+func (j *Journal) AppendBatch(records []Record) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.faulted != nil {
@@ -161,17 +171,24 @@ func (j *Journal) Append(kind string, value any) error {
 	if j.file == nil {
 		return errors.New("journal is closed")
 	}
-	record, err := NewRecord(kind, value)
-	if err != nil {
-		return err
+	frames := make([][]byte, len(records))
+	for i, record := range records {
+		frame, err := encodeFrame(record)
+		if err != nil {
+			return err
+		}
+		frames[i] = frame
 	}
-	frame, err := encodeFrame(record)
-	if err != nil {
-		return err
-	}
-	n, err := j.file.Write(frame)
-	if err == nil && n != len(frame) {
-		err = io.ErrShortWrite
+	var err error
+	for _, frame := range frames {
+		var n int
+		n, err = j.file.Write(frame)
+		if err == nil && n != len(frame) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			break
+		}
 	}
 	if err == nil {
 		err = j.file.Sync()
@@ -180,6 +197,11 @@ func (j *Journal) Append(kind string, value any) error {
 		j.faulted = err
 	}
 	return err
+}
+
+func FrameSize(record Record) (int64, error) {
+	frame, err := encodeFrame(record)
+	return int64(len(frame)), err
 }
 
 // Compact atomically replaces the journal with a complete state snapshot.

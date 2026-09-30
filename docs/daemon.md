@@ -322,6 +322,8 @@ canary:
   paths: [/root, /etc, /var/lib]
 collector:
   url: https://logs.internal:8443/sady
+  token_file: /etc/sady/collector.token # Private, owned by the daemon user.
+  ca_file: /etc/sady/collector-ca.pem  # Optional; otherwise system roots.
   heartbeat: 10s
   max_spool_bytes: 1073741824
 interdict:
@@ -372,10 +374,12 @@ trigger at most one full store scan per five seconds; the five-second periodic
 scan processes queued hints and catches missed events. Binding failures remain
 visible in status. The source supervisor now reports source attach evidence,
 health, scope and losses, plus coverage per registered target and objective.
-Snapshot polling is implemented; event adapters are not, so event-time, canary and
-remote-delivery requirements still refuse launch. Continuous pre-execution
-coverage remains unavailable. Configuring a preferred source, canary or
-collector does not advertise active coverage.
+Snapshot polling and authenticated durable collector delivery are implemented.
+Event adapters are not, so event-time and canary requirements still refuse
+launch. Continuous pre-execution coverage remains unavailable. Configuring a
+preferred source or canary does not advertise active coverage. Remote delivery
+requires an acknowledged fresh heartbeat and a healthy local spool; setting a
+collector URL alone cannot satisfy it.
 
 Every daemon store inventory operation has a ten-second deadline, covering
 the complete managed-container scan rather than each individual Podman
@@ -438,8 +442,9 @@ launcher and CLI reporter. In the current slice, the CLI owns breach actions
 for every target it supervises. The verified interdiction slice transfers
 ownership for bound targets to the daemon while removing the CLI action in the
 same change. The daemon owns the Unix socket, target registry and read-only
-snapshot polling now; event sensors and remote delivery follow in later
-slices. Snapshot findings go to its structured log. Podman remains the authority for container lifecycle facts. The
+snapshot polling and durable remote delivery now; event sensors follow in later
+slices. Snapshot findings go to its structured log and configured collector.
+Podman remains the authority for container lifecycle facts. The
 collector is an independent service; the daemon cannot configure its deadman
 alert from the host it watches.
 
@@ -721,8 +726,10 @@ limits of 128 records and 1 MiB of evidence. Status reports graph health and
 per-target readiness/potentially uncontained task counts; only root receives
 the latest 128 host observation summaries. Operation evidence and migration
 records retain full raw provenance and attribution in local logs. Routine
-fork/exec/exit logs are sampled as described below. Durable remote delivery is a
-later task; unknown observations remain host alerts, never invented target
+fork/exec/exit logs are sampled as described below. Configured remote delivery
+retains operation, migration and uncertain observation evidence independently
+of logging; ordinary matched lifecycle traffic is represented by heartbeat
+attribution counters. Unknown observations remain host alerts, never invented target
 events or containment decisions.
 
 ### Implemented rule evaluation
@@ -853,8 +860,10 @@ IDs and sequences, receive timestamps, total suppressed count and confidence
 counts. Uncertain lifecycle summaries are warnings. Summaries flush during
 idle periods or shutdown; source changes cannot merge sessions. All observations
 still reach attribution before logging, and full operation/object evidence and
-migration records remain unsampled. Future finding correlation and evidence
-delivery must consume observations directly, independent of log sampling.
+migration records remain unsampled. Finding correlation and remote evidence
+delivery consume observations directly, independent of log sampling. The
+collector omits routine matched lifecycle records to preserve burst throughput;
+identity counters in heartbeats account for them.
 
 The synthetic regression target is 5,000 distinct fork observations/sec for
 two seconds (10,000 new task identities), with the default 128-slot ingress and
@@ -870,15 +879,12 @@ overflow and identity/history limits remain explicit loss/degraded states.
 
 ### Durability, coverage and decisions
 
-Use one local writer for a framed, checksummed, append-only journal and
-outbox, with replay up to the last valid frame after a crash. Fsync identity
-bindings, incident intents, action results, and remote acknowledgement
-cursors; batch ordinary observations within a documented loss bound. Assign
-collector sequence numbers when records enter the durable outbox. Replay
-unacknowledged records in order after restart and compact only acknowledged
-segments. Bound disk use; an exhausted spool is a high-severity evidence-loss
-state, not a reason to block containment. The remote collector deduplicates
-by host ID, boot ID and sequence number.
+The registry and collector outbox use framed, checksummed journals, replaying
+complete records after a crash. Identity bindings, incident intents, action
+results and remote acknowledgement cursors are fsynced. Ordinary remote
+evidence is batched within the bounds described below. An exhausted spool
+remains an explicit evidence-loss state while the authoritative local journal
+continues to gate decisions.
 
 The current registry journal syncs every prepare, bind attempt, verified bind,
 lifecycle transition, binding failure, incident intent/result and operator
@@ -898,6 +904,171 @@ including operator resets. The growth threshold is added to the snapshot
 size, so a large live registry does not trigger compaction on every tick.
 Incident history and live registry size remain part of the retained state;
 8 MiB is a compaction interval, not a maximum journal size.
+
+### Implemented collector delivery
+
+`collector.url` enables version 1 JSON receipts over HTTPS. `token_file` must be
+a clean absolute path to a private regular file owned by the daemon user
+(normally `0600`). It contains an operator-issued bearer credential of at
+least 32 non-whitespace characters; symlinks and exposed files are rejected.
+`ca_file` optionally supplies PEM roots; otherwise TLS uses the system trust
+store. TLS verification is mandatory, TLS 1.2 is the minimum, redirects are
+rejected, and each complete HTTP operation has a five-second deadline. An
+empty URL disables the collector. Enabled configurations need a heartbeat of
+at least one second and a spool of at least 64 KiB.
+
+The outbox lives under `state_dir/collector`, with separate private
+`metadata/state.journal` and `events/state.journal` files. Its random host ID
+is persistent across daemon and host restarts. Boot identity stays attached
+to each event. Sequence numbers increase across boots: the next sequence is
+reserved and fsynced before event frames are written, so a torn suffix cannot
+reuse it. A checksum failure refuses startup; an incomplete suffix is discarded
+and reported. Startup also adds a `recovery_loss` epoch after an unclean close,
+since the count of unsynced ordinary records is unknown. This is a possible-loss
+marker, separate from the exact `dropped` admission count. Failed batches also
+persist a loss epoch even if storage subsequently recovers.
+
+Registry changes first fsync their authoritative local record, then attempt
+the synchronous outbox append before publication. Identity bindings, incident
+candidates/intents, action results and resets therefore precede any future
+executor side effect. Recovered registry snapshots enter the outbox at startup,
+including when delivery is first enabled. Remote rejection cannot prevent a
+locally journaled containment decision; spool faults and losses stay visible.
+This slice adds no containment executor and keeps the existing CLI action owner.
+
+Snapshots, findings and operation, migration or uncertain observations use a
+separate memory queue. Admission never waits for network or fsync. The writer
+flushes every 250 ms, with a maximum of 128 records or 4 MiB waiting unsynced;
+disk stalls can extend that time window. An abrupt crash can lose that queue,
+which the recovery epoch reports. Routine matched fork/exec/exit observations
+are accounted for in heartbeat identity counters rather than individually
+spooled. Critical appends first drain the queue. Individual payloads are limited
+to 768 KiB and durable pending records to 4,096. Overflow counts rejected records
+without overwriting unacknowledged evidence.
+
+`max_spool_bytes` bounds journal data, including the temporary replacement
+files used during compaction. Half the budget after two 4 KiB metadata reserves
+is available to the data journal; the other half permits atomic replacement.
+Filesystem metadata and lock files are outside this byte accounting. Data
+compaction discards only acknowledged prefixes and amortizes copying as ACKs
+arrive. The configured bound is independent of registry retention. Reducing it
+below recovered data size refuses startup rather than deleting evidence.
+
+The sender replays one unacknowledged record at a time, preserving order across
+outage, restart and boot changes. Each request contains `version`, `event`
+(`host_id`, `boot_id`, `sequence`, `kind`, `at`, `payload`), `sent_at`, `dropped`,
+`recovery_loss`, `loss_generation`, `backlog` and `lease_millis`. HTTP 200 must
+return a JSON ACK with exactly matching `version`, `host_id`, `boot_id`,
+`sequence`, `loss_generation` and `lease_millis`. ACK bodies are capped at
+16 KiB. The cursor is fsynced before reclaiming evidence. Duplicate ACKs are
+idempotent; mismatched or skipped ACKs leave the head pending. Network failures
+retry after one second. Neither a successful connection nor an ordinary record
+ACK establishes heartbeat coverage.
+
+Heartbeats capture source health/scope/loss, target scan and evaluation status,
+journal health, identity counters and collector status. Their `captured_at`,
+`expires_at` and `lease_millis` define an expiry exactly three configured
+heartbeat intervals after capture. Oversized or unencodable health is replaced
+by an explicit omission notice and increments the dropped count. Backlogged
+heartbeats retain their original expiry. A fresh authenticated ACK, a running
+worker, a non-full healthy spool and acknowledgement of the latest loss
+generation are required for remote-delivery coverage. Expiry, new loss and
+writer faults immediately disarm that coverage, independent of the supervisor
+health polling interval. Status exposes `collector.host_id`, backlog and bytes,
+queued records, full/error state, dropped/recovery counters, loss generation,
+sequence/ACK cursors and heartbeat expiry. Counters remain historical after
+recovery; coverage recovery proves the collector received the loss report.
+
+#### Independent receipt and deadman component
+
+`internal/daemon/collector.Receiver` implements the collector-side contract;
+there is no standalone collector CLI in this slice. Host it in a separate
+process/machine with persistent storage, an HTTPS server and independent alert
+dispatch. `OpenReceiver(dir, 3*heartbeat, authorize)` opens its receipt journal;
+`BearerHosts` binds each credential to exactly one daemon `collector.host_id`.
+`Enroll(hostID)` persists an initial collector-owned deadline even for a host
+that never connects. Serve the receiver as an HTTPS POST handler and run
+`Watch(ctx, interval, notify)` on the collector to dispatch expiry, evidence
+loss and backlog transitions. These operations are performed by the collector
+operator; pre-connection enrollment and alert dispatch are independent of the
+monitored daemon. A first valid receipt also creates a tracked host, with no
+live deadline until a fresh heartbeat arrives.
+TLS termination must leave the handler's request TLS state trustworthy.
+
+The receiver limits requests to 1 MiB, checks host authorization and the exact
+lease contract, and fsyncs a receipt before ACK. It deduplicates by
+`(host_id, boot_id, sequence)` plus an evidence digest; changed duplicate evidence
+and sequence reuse under a different boot are rejected. Deduplication and
+enrollment deadlines survive receiver restart. A duplicate receipt may update
+new loss metadata durably but never renews a heartbeat. Old replayed heartbeats
+also cannot renew a deadline. Fresh heartbeat expiry derives from capture,
+not delivery time, and captures over one second ahead of the receiver clock
+are rejected. The expiry contract assumes NTP or equivalent keeps host and
+collector wall-clock offset within one second and avoids large backward clock
+steps. A host clock ahead by the accepted offset delays expiry by up to one
+second; a clock behind shortens the usable lease. This is an absolute wall-clock
+deadline preserved across collector restart, not a clock-independent proof of
+daemon liveness. Allow for network latency and the collector's watch scheduling
+interval when sizing the three-heartbeat lease.
+
+`Watch` alerts on transitions, including silence after daemon death; repeated
+notification/escalation policy belongs to its independent dispatch callback.
+Source-health evidence is retained in the bounded recent receipt window for
+collector analysis. The receiver owns retention of its internal state:
+
+| Retained state | Limit |
+| --- | --- |
+| Hosts, including enrollment-only hosts | 4,096 |
+| Latest state per host, including the last accepted receipt digest | 4 KiB of framed journal data |
+| Recent full receipts per host | 64 records and 4 MiB of framed data |
+| Recent full receipts across all hosts | 4,096 records and 32 MiB of framed data |
+| Growth after a compacted snapshot | 8 MiB, checked before appending |
+
+The oldest receipts are evicted when either the per-host or fleet-wide count
+or byte limit is crossed. `seen` is pruned with that same window; retention
+uses arrival order/count/bytes rather than wall-clock age. Each host keeps its
+latest sequence, deadline, loss counters and last accepted boot/sequence/digest
+independently of receipt-window eviction. The sender permits one unacknowledged
+head at a time, so this last digest preserves its lost-ACK retry even after a
+long outage or heavy traffic from other hosts. Older duplicates need a retained
+receipt; once pruned, the persistent sequence high-water mark rejects them.
+Changed evidence or reuse under another boot is rejected in both cases.
+Eviction does not erase historical loss counters or renew heartbeat deadlines.
+
+The receiver atomically compacts to recent receipts plus the latest state for
+every host before another append would exceed the growth allowance. Startup
+also prunes and compacts, migrating older unbounded journals. A compacted
+snapshot contains at most 48 MiB, the active journal at most 56 MiB, and old
+journal plus temporary replacement at most 104 MiB. These are framed-byte
+bounds excluding filesystem metadata and the lock file. A host contributes at
+most 4 MiB plus 4 KiB to the retained snapshot; the 8 MiB growth allowance is
+shared across hosts. Requests are capped at 1 MiB, payloads at 768 KiB and
+host/boot/kind identifiers at 256 bytes without NUL; a proposed latest host
+snapshot exceeding 4 KiB is rejected before persistence. Existing legacy
+journals can already exceed the new limits and need space for their first
+replacement. Compaction or append failure, including disk-full, returns 503
+without publishing or ACKing the new state. Already durable duplicate receipts
+remain idempotently acknowledgeable. Full receipts age out intentionally;
+long-term audit archival and storage provisioning are operator responsibilities.
+The daemon's local spool has its separate fixed bound above.
+
+One receiver mutex serializes all hosts through journal fsync and compaction.
+New receipts, enrollment and new loss metadata each require a sync before ACK;
+there is no parallel writer or group commit. Their sustained throughput is
+therefore bounded by roughly one transition per fsync latency, with encoding,
+disk bandwidth and periodic compaction reducing it further. Exact duplicate
+retries need no new sync. Compaction also delays request handling and the local
+watcher's state read; overload can produce sender timeouts, backlog and expiry
+alerts even when transport is reachable. Size the fleet's aggregate heartbeat
+and evidence rate for this writer, or deploy independent receiver instances
+with hosts assigned to one owner each. The sender's five-second call deadline
+and loss/backlog reporting still apply under overload.
+
+Tests cover authenticated outage/replay, daemon and receiver restart,
+duplicate/invalid ACKs, stale heartbeat replay, never-connected enrollment,
+independent expiry, queue/disk isolation, full spool, durable loss recovery,
+count/byte pruning, automatic compaction, legacy migration and storage failure
+without publishing an ACK.
 
 Coverage is a separate state vector per target and objective (event-time
 namespace changes, denial attempts, canary attribution, egress attempts,
