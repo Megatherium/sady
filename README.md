@@ -23,6 +23,8 @@ was not there at startup, a writable path nobody declared.
 
 ## Quick start
 
+Building requires Go 1.25 or newer.
+
 ```sh
 mkdir -p /var/lib/sady/scratch
 cp examples/agent.yaml spec.yaml   # then edit image, scratch path, command
@@ -64,8 +66,13 @@ ordered replay and acknowledged source-health heartbeats. Status reports its
 backlog, spool exhaustion and evidence losses. The independent collector
 component persists receipts and detects missed heartbeats; see
 [the delivery contract](docs/daemon.md#implemented-collector-delivery).
-Event sensors are still pending, so requirements for those sources remain
-unmet. Continuous pre-execution coverage is always refused
+The native Linux x86_64 event adapter requires a verified kernel attachment,
+safe test events and independent target attribution before meeting event-time
+requirements. Optional Falco JSON ingestion retains supplemental alerts with
+explicitly unknown incarnation evidence; it cannot meet those requirements.
+See [sensor setup and limits](docs/daemon.md#implemented-kernel-and-falco-adapters).
+Audit, canary and managed network adapters remain pending.
+Continuous pre-execution coverage is always refused
 until a tested launch hook exists. Managed launches no longer use `--replace`;
 an existing name must be resolved explicitly.
 Until verified daemon interdiction is implemented, `sady run` still performs

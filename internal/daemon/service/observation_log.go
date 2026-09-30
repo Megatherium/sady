@@ -15,6 +15,7 @@ type lifecycleLogWindow struct {
 	source, run                 string
 	session                     uint64
 	start                       time.Time
+	nextSample                  time.Time
 	samples, suppressed         uint64
 	matched, ambiguous, unknown uint64
 	first, last                 source.Observation
@@ -43,7 +44,9 @@ func (l *observationLogger) record(ctx context.Context, obs source.Observation, 
 			w = &lifecycleLogWindow{source: obs.Source, run: obs.SourceRunID, session: obs.Session, start: now}
 			l.windows[obs.Source] = w
 		}
-		if w.samples >= lifecycleLogSamples {
+		// Space samples across the window: twenty slow writes in succession
+		// can fill ingress at the start of a lifecycle burst.
+		if w.samples >= lifecycleLogSamples || now.Before(w.nextSample) {
 			switch a.Confidence {
 			case "matched":
 				w.matched++
@@ -63,6 +66,7 @@ func (l *observationLogger) record(ctx context.Context, obs source.Observation, 
 			return
 		}
 		w.samples++
+		w.nextSample = now.Add(time.Second / lifecycleLogSamples)
 	}
 	level := slog.LevelInfo
 	if a.Confidence != "matched" || a.Migrated {

@@ -50,7 +50,7 @@ func TestLifecycleLogSamplingPreservesFindingEvidenceAndSequenceSummary(t *testi
 	a := identity.Attribution{Confidence: "matched", TargetRef: "target"}
 	for seq := 1; seq <= 1000; seq++ {
 		obs.ID, obs.Sequence, obs.SeenAt = fmt.Sprintf("sensor/run/2/%d", seq), uint64(seq), now
-		l.record(t.Context(), obs, a, now)
+		l.record(t.Context(), obs, a, now.Add(time.Duration(seq-1)*time.Millisecond))
 	}
 	// Denials/canary/object evidence and migrated tasks cannot disappear into
 	// a routine lifecycle summary, even after the sampling budget is spent.
@@ -71,7 +71,7 @@ func TestLifecycleLogSamplingPreservesFindingEvidenceAndSequenceSummary(t *testi
 		t.Fatalf("matched finding lost provenance: %+v", full)
 	}
 	summary := records[len(records)-1].attrs
-	if summary["suppressed"] != uint64(980) || summary["first_sequence"] != uint64(21) || summary["last_sequence"] != uint64(1000) || summary["matched"] != uint64(980) || summary["session"] != uint64(2) {
+	if summary["suppressed"] != uint64(980) || summary["first_sequence"] != uint64(2) || summary["last_sequence"] != uint64(1000) || summary["matched"] != uint64(980) || summary["session"] != uint64(2) {
 		t.Fatalf("summary lost sequence/count evidence: %+v", summary)
 	}
 }
@@ -89,7 +89,7 @@ func TestLifecycleLogSummaryIncludesUnknownsAndResetsAcrossSessions(t *testing.T
 	l.record(t.Context(), obs, identity.Attribution{Confidence: "matched"}, now)
 	l.flush(t.Context())
 	records := h.snapshot()
-	if len(records) != lifecycleLogSamples+2 || records[lifecycleLogSamples].attrs["unknown"] != uint64(80) || records[lifecycleLogSamples+1].attrs["session"] != uint64(2) {
+	if len(records) != 3 || records[1].attrs["unknown"] != uint64(99) || records[2].attrs["session"] != uint64(2) {
 		t.Fatal("sampling erased uncertainty or mixed attachment sessions")
 	}
 }

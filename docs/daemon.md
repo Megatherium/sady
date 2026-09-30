@@ -317,6 +317,7 @@ sources:
   audit_manage: false
   nft_manage: false
   prefer: [ebpf, external_sensor, audit, poll]
+  falco_json: ""              # optional root-owned Falco JSON output
 canary:
   enabled: true
   paths: [/root, /etc, /var/lib]
@@ -861,9 +862,11 @@ The serial consumer preserves lifecycle ordering and amortizes parent reads
 across fork bursts. Independently measured facts for a host PID/start-time
 pair expire after 100 ms; hits never renew that expiry and always recheck the
 live PID/start time and parent PID. Generic `operation` observations can reuse
-facts only when a supplied cgroup ID agrees with the measured object. Missing
-IDs, contradictory cgroup/namespace evidence and all task/boundary transitions
-force full reads. New fork children are always independently read; the parent
+facts only when a supplied cgroup ID agrees with the measured object. Complete
+exec/exit events with all seven namespace IDs can use that same fixed lease;
+each hit still verifies the live incarnation, and any contradiction forces a
+full read. Sparse lifecycle events and explicit boundary transitions force
+full reads. New fork children are always independently read; the parent
 uses the same bounded cache. Facts that expire before attribution is committed
 are refreshed once outside the graph lock; continued stalls remain unknown.
 Attribution includes `facts_at` and `facts_valid_until`, and
@@ -877,7 +880,8 @@ bounded indexed ring. Root status copies only its latest 128 detached summaries
 and never scans the process graph to collect alerts.
 
 Each source/session logs up to twenty detailed routine lifecycle observations
-per one-second window. Summaries include source/run/session, first/last ingress
+per one-second window, spaced at least 50 ms apart so an initial batch of slow
+log writes cannot stall the consumer. Summaries include source/run/session, first/last ingress
 IDs and sequences, receive timestamps, total suppressed count and confidence
 counts. Uncertain lifecycle summaries are warnings. Summaries flush during
 idle periods or shutdown; source changes cannot merge sessions. All observations
@@ -894,10 +898,164 @@ a slow log handler; it asserts no ingress drops, healthy scoped coverage,
 amortized parent reads and complete sampled/summary accounting. On a Ryzen 7
 PRO 5850U it processes approximately 5,000 events/sec with 21 full parent reads
 and 40 detailed lifecycle samples; the same burst passes race instrumentation.
-This measures consumer throughput rather than real kernel attachment or loss
-behavior. `sady-32z0` remains held until these fixes land and still requires a
-burst-scale test with its actual adapter. Beyond the bounded capacity, source
+The production kernel adapter has a second replay test with 10,000 distinct
+forks plus exec/exit records: 30,000 records in about two seconds, with its real
+binary decoder, namespace-capable source, attribution and rule evaluation.
+Every child is independently measured once; complete exec/exit records borrow
+that measurement without renewing its expiry. This 15,000 records/sec performance
+gate runs without race instrumentation; the baseline 5,000 events/sec test and
+the sensor concurrency tests also run under the race detector.
+Replay measures userspace throughput, not the privileged kernel producer.
+Beyond the bounded capacity, source
 overflow and identity/history limits remain explicit loss/degraded states.
+
+### Implemented kernel and Falco adapters
+
+The source catalog now registers the native adapter and optional Falco reader.
+Neither adds a containment actor. Local breach actions remain until the
+verified interdiction handoff lands.
+
+#### Native kernel source
+
+The embedded CO-RE object supports Linux x86_64 with host cgroup v2, readable
+BTF and usable BPF tracing privileges. Probe checks inputs; loading and every
+attachment must actually succeed. Fork/exec/exit tracepoints, syscall entry and
+return, and the `security_file_open` tracing hook form one attachment session.
+Start and health checks exercise a safe held child, a `getpid` return, and
+opening a private watched inode. PID/start ticks, parent incarnation, cgroup
+object ID and namespace IDs are compared with independent host proc facts
+before coverage is healthy. A missing hook, incompatible layout, lockdown
+restriction or failed witness leaves coverage unavailable or degraded.
+
+Records capture task start boottime in the kernel and convert to x86_64
+USER_HZ ticks; later proc reads never fill a missing event incarnation.
+Syscall task IDs are host TIDs. Process births record the parent group leader's
+incarnation from the child's actual parent, including `CLONE_PARENT`, matching
+proc PPID semantics; thread births are omitted. The PID
+namespace is the task's active namespace, rather than its namespace for future
+children. Fork cgroup evidence comes from the child, including clone-into-cgroup
+cases. Late exit events can retain only incarnation evidence. Native timestamps
+are mapped from boottime using a measured clock sample. The proc stat clock
+semantics are described in [the kernel implementation](https://github.com/torvalds/linux/blob/master/fs/proc/array.c).
+
+The syscall subset includes `setns`, `unshare`, mount operations, `pivot_root`,
+device creation, module/kexec operations, `ptrace`, `process_vm_writev`, `bpf`,
+and `perf_event_open`; the complete table lives in `kernel/decode.go`.
+EPERM/EACCES returns become denial evidence; other failed operations remain
+attempts with their return code. Seccomp decisions preceding syscall entry,
+other architectures, ia32/x32, arbitrary filesystem I/O, credentials and network
+coverage are excluded. Observed compat ABI traffic explicitly disarms this
+native session instead of interpreting its syscall numbers as x86_64.
+This includes `int 0x80` from a 64-bit code segment: the kernel's `TS_COMPAT`
+flag, code selector and x32 syscall bit determine the ABI.
+Compat entries have a separate counter and diagnostic from ring/evidence loss,
+but both disarm the entire native source, including process/namespace coverage.
+On mixed-ABI hosts, a resident 32-bit process can keep this source unavailable.
+Reprobe cannot restore coverage while compat traffic continues. Stop or isolate
+that workload from this monitored host before reprobe; supported multi-ABI
+decoding is not implemented. A session stays degraded after compat traffic ends
+until a new attachment passes its witnesses.
+Short-lived tasks that cannot be independently corroborated remain unknown.
+
+A trusted object registry can atomically replace up to 1,024 device/inode
+watches through `SetObjects`; reprobe retains the watch set. A separate single
+inode map holds the temporary health witness. Hook entry proves an attempted
+open on that resolved inode, not successful access or host-only canary presence.
+There are no raw-path object proofs and no canary capability until its registry
+and success evidence are implemented.
+
+The ring holds 4 MiB, pending selected syscalls are bounded to 32,768 threads,
+and the liveness window retains 128 fixed witness records selected through a
+bounded two-incarnation probe set; unrelated host traffic cannot evict the witness.
+The probe thread and held child are independently measured by PID/start time
+and cgroup. Classification waits across child creation and measurement, so
+early fork/exec records cannot escape before the child's identity is known.
+Only that child's lifecycle, the probe's `getpid`, and its private inode attempt
+stay internal; they produce no identity findings or collector events. Other
+children and tasks in the same cgroup remain observable. PID reuse and other
+watched objects do not match these private identities.
+Per-CPU counters account for
+ring reservation failures, unreadable evidence, pending-map failures and
+unsupported ABI traffic. Decoder and downstream rejection also count as loss.
+Counters are checked every 100 ms while reading and during health checks, with
+immediate `source.loss` notification on a detected change. A fresh witness does
+not erase a gap; operator reprobe is required.
+
+Builds require Go 1.25 and use Cilium eBPF v0.22, including support for the newer
+BTF header layout. Regeneration uses clang 23.1.2 with the BPF target:
+`go generate ./internal/daemon/sensor/kernel`. The compiled ELF is checked in;
+deployment does not require clang. See the [upstream BTF change](https://github.com/cilium/ebpf/pull/2042).
+`TestNativeELFMatchesSource` regenerates into a temporary directory and compares
+both ELF and Go bindings byte for byte. It runs automatically when this compiler
+is present; require it as a build gate (missing/wrong compiler fails) with:
+
+```sh
+SADY_TEST_BPF_GENERATION=1 go test ./internal/daemon/sensor/kernel \
+  -run TestNativeELFMatchesSource -count=1
+```
+
+The generator version is pinned in `go.mod`; bpf2go normalizes debug source paths
+and omits compiler-identification metadata. After an intentional compiler or
+generator upgrade, regenerate, update the compiler pin in the test and docs,
+and run this gate before committing the new artifacts.
+
+The unprivileged tests validate binary fields, loss gates, host BTF relocations
+and replay throughput. The live attachment/burst test is opt-in and requires
+clang for its harmless `int 0x80` regression fixture. It verifies 10,000 safe
+syscall returns without loss, then checks that compat traffic disarms coverage:
+
+```sh
+go test -c -o /tmp/sady-kernel.test ./internal/daemon/sensor/kernel
+sudo env SADY_TEST_BPF=1 /tmp/sady-kernel.test \
+  -test.run TestNativePrivilegedAttachmentAndSyscallBurst -test.v
+```
+
+This session verified relocations on Linux 7.2.7 and the 30,000-record replay.
+It could not execute the privileged attachment test: the process lacks BPF
+capabilities and passwordless sudo. The runtime admission checks remain
+mandatory on every deployment.
+
+#### Supplemental Falco JSON
+
+Set `sources.falco_json` to a host Falco JSON output file. The file and every
+ancestor must be root-owned, unwritable by other users and symlink-free.
+The adapter reads new newline-delimited records after subscription, verifies
+Falco 0.42–0.45 kernel metrics and an actual safe open event, and reports
+filtered alerts without event-time, denial or attribution capabilities.
+There is no generic gRPC or Tetragon adapter.
+
+The documented envelope uses `hostname`, `source`, `rule`, `time` and
+`output_fields`. Required syscall output fields are `proc.pid`, `proc.pid.ts`,
+`evt.type` and numeric `evt.rawres`; `fd.name` remains a raw path. Deprecated
+`evt.dir` is optional. Falco's process start field is epoch nanoseconds, so this
+adapter leaves PID start ticks, cgroup, namespaces and resolved object IDs
+unknown. It cannot promote those alerts into target action evidence. See
+[supported fields](https://falco.org/docs/reference/rules/supported-fields/) and
+[direction deprecation](https://falco.org/blog/falco-0-42-0/).
+
+Enable JSON output, unbuffered file output and one-second metric snapshots;
+append the required syscall fields to the configured rules. An example Falco
+configuration excerpt is in `examples/falco-output.yaml`, and its safe witness
+rule is in `examples/falco-witness.yaml`. The operator installs these alongside
+the existing Falco policy. Sady never rewrites that policy. See Falco's
+[output configuration](https://github.com/falcosecurity/falco/blob/master/falco.yaml)
+and [metrics contract](https://falco.org/docs/concepts/metrics/).
+The one-second metrics interval is required for this adapter configuration:
+health expires after ten seconds, so a ten-second interval sits at the expiry
+boundary and can make health flap. Set `metrics.interval: 1s`; do not retain
+the upstream default when enabling this feed. Falco 0.42 and 0.45 actually
+default to one hour, which cannot meet this freshness contract; see the
+[versioned configuration](https://github.com/falcosecurity/falco/blob/0.45.0/falco.yaml#L1144).
+
+Health requires a fresh snapshot of `scap.n_drops`,
+`falco.outputs_queue_num_drops`, engine/version and process/host boot timestamps.
+Both source and receive timestamps expire after ten seconds. Counter increases,
+reset/restart, malformed schema, hostname mismatch, oversized 32 KiB frames,
+replacement or truncation disarm the source. A 256-byte append boundary detects
+copytruncate even if the file has already grown past the previous offset.
+Each drain is capped at 1 MiB; shutdown cannot be starved by an event storm.
+Rotation needs an explicit reprobe. Parser/schema fixtures run here; a live
+Falco installation was not available for end-to-end verification.
 
 ### Durability, coverage and decisions
 

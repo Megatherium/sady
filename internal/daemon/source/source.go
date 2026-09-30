@@ -95,7 +95,9 @@ type Observation struct {
 	Sequence    uint64 `json:"sequence"`
 	// A source.loss observation reports the session's cumulative sensor loss
 	// immediately; Health repeats the counter as a periodic backstop.
-	SensorLoss       uint64            `json:"sensor_loss,omitempty"`
+	SensorLoss uint64 `json:"sensor_loss,omitempty"`
+	// LossReason is a bounded diagnostic from source.loss, never action proof.
+	LossReason       string            `json:"loss_reason,omitempty"`
 	SourceEventID    string            `json:"source_event_id,omitempty"`
 	Kind             string            `json:"kind"`
 	SeenAt           time.Time         `json:"seen_at"`

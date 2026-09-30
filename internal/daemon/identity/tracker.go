@@ -602,7 +602,17 @@ func (t *Tracker) Handle(ctx context.Context, obs source.Observation) Attributio
 	if obs.PID > 0 && obs.PIDStartTicks > 0 {
 		// Fork children are newly measured; parent facts amortize across the
 		// burst. Operation facts may be reused only within FactFreshFor.
-		force := obs.Kind != "operation" || obs.CgroupID == 0
+		// A complete exec/exit snapshot can corroborate the same bounded
+		// membership cache as an operation. Incarnation is checked on every
+		// hit, any raw contradiction forces a full read, and no event extends
+		// the original independent facts' expiry. Sparse lifecycle events
+		// still force a new measurement.
+		complete := obs.CgroupID != 0
+		for _, name := range []string{"mnt", "pid", "net", "user", "uts", "ipc", "cgroup"} {
+			complete = complete && obs.NamespaceIDs[name] != 0
+		}
+		reuse := obs.Kind == "operation" || ((obs.Kind == "process.exec" || obs.Kind == "process.exit") && complete)
+		force := !reuse || obs.CgroupID == 0
 		f, readErr = t.readCached(ctx, hostproc.Identity{PID: obs.PID, StartTicks: obs.PIDStartTicks}, obs, force)
 	}
 	if obs.Kind == "process.fork" && obs.ParentPID > 0 && obs.ParentStartTicks > 0 {

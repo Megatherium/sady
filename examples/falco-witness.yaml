@@ -1,0 +1,8 @@
+# Add to the operator's Falco rules_files. Keep the normal host rules enabled.
+# The daemon's temporary-file directory must be /tmp for this witness prefix.
+- rule: Sady sensor witness
+  desc: Harmless private-file open confirms the configured JSON output channel.
+  condition: evt.type in (open, openat) and evt.rawres >= 0 and fd.name startswith /tmp/sady-falco-witness-
+  output: Sady sensor witness pid=%proc.pid start=%proc.pid.ts syscall=%evt.type result=%evt.rawres file=%fd.name
+  priority: NOTICE
+  source: syscall

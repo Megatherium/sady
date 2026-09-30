@@ -1,0 +1,24 @@
+# Merge this excerpt into the operator-owned Falco 0.42–0.45 configuration.
+# Pre-create /var/log/falco and its output file as root; no group/world writes.
+json_output: true
+json_include_output_fields_property: true
+buffered_outputs: false
+file_output:
+  enabled: true
+  keep_alive: true
+  filename: /var/log/falco/sady.jsonl
+metrics:
+  enabled: true
+  # Required for Sady's 10s freshness gate; do not use the upstream default.
+  interval: 1s
+  output_rule: true
+  kernel_event_counters_enabled: true
+append_output:
+  - match:
+      source: syscall
+    extra_fields:
+      - proc.pid
+      - proc.pid.ts
+      - evt.type
+      - evt.rawres
+      - fd.name

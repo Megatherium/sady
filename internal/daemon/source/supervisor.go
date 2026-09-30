@@ -486,7 +486,10 @@ func (s *Supervisor) checkHealth(ctx context.Context, e *entry) {
 		if e.status.Healthy && !health.ResyncedAt.Before(e.status.LastLoss) && !health.ResyncedAt.After(health.CheckedAt) && !health.ResyncedAt.After(now) {
 			e.gap = false
 		} else {
-			e.status.Healthy, e.status.Reason = false, "source has unreconciled observation loss"
+			e.status.Healthy = false
+			if health.Healthy || e.status.Reason == "" {
+				e.status.Reason = "source has unreconciled observation loss"
+			}
 		}
 	}
 	if !e.status.Healthy {
@@ -544,6 +547,9 @@ func (s *Supervisor) emit(e *entry, session uint64, obs Observation) bool {
 	obs.NamespaceIDs, obs.Payload = maps.Clone(obs.NamespaceIDs), maps.Clone(obs.Payload)
 	if obs.Kind == "source.loss" {
 		s.accountSensorLoss(e, obs.SensorLoss, now)
+		if e.gap && obs.LossReason != "" {
+			e.status.Reason = obs.LossReason
+		}
 	}
 	e.status.LastEvent = now
 	select {
@@ -579,13 +585,13 @@ func validateProbe(probe Probe) error {
 }
 
 func validateObservation(obs Observation) error {
-	if obs.Kind == "" || len(obs.Kind) > 128 || len(obs.SourceEventID) > 4096 || len(obs.RawPath) > 4096 || obs.PID < 0 || obs.ParentPID < 0 || len(obs.Payload) > 32 || len(obs.NamespaceIDs) > 32 {
+	if obs.Kind == "" || len(obs.Kind) > 128 || len(obs.LossReason) > 512 || len(obs.SourceEventID) > 4096 || len(obs.RawPath) > 4096 || obs.PID < 0 || obs.ParentPID < 0 || len(obs.Payload) > 32 || len(obs.NamespaceIDs) > 32 {
 		return errors.New("observation fields exceed limits or omit kind")
 	}
 	if obs.Result != "attempted" && obs.Result != "denied" && obs.Result != "succeeded" && obs.Result != "observed" {
 		return errors.New("unknown operation result")
 	}
-	bytes := len(obs.Kind) + len(obs.SourceEventID) + len(obs.RawPath) + len(obs.Result)
+	bytes := len(obs.Kind) + len(obs.SourceEventID) + len(obs.RawPath) + len(obs.Result) + len(obs.LossReason)
 	for key, value := range obs.Payload {
 		if len(key) > 128 || len(value) > 4096 {
 			return errors.New("payload fields exceed limits")

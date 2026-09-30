@@ -15,6 +15,7 @@ sources:
   audit_manage: false
   nft_manage: false
   prefer: [ebpf, external_sensor, audit, poll]
+  falco_json: "" # Optional root-owned Falco JSON output; see docs/daemon.md.
 canary:
   enabled: true
   paths: [/root, /etc, /var/lib]

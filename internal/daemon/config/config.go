@@ -47,6 +47,7 @@ type Sources struct {
 	AuditManage bool     `yaml:"audit_manage"`
 	NftManage   bool     `yaml:"nft_manage"`
 	Prefer      []string `yaml:"prefer"`
+	FalcoJSON   string   `yaml:"falco_json,omitempty"`
 }
 
 type Canary struct {
@@ -132,6 +133,9 @@ func (c Config) Validate() error {
 		errs = append(errs, errors.New("launch.on_daemon_absent must be warn_local or refuse"))
 	}
 	seen := map[string]bool{}
+	if c.Sources.FalcoJSON != "" && (!filepath.IsAbs(c.Sources.FalcoJSON) || filepath.Clean(c.Sources.FalcoJSON) != c.Sources.FalcoJSON) {
+		errs = append(errs, errors.New("sources.falco_json must be a clean absolute path"))
+	}
 	for _, source := range c.Sources.Prefer {
 		if source != "ebpf" && source != "external_sensor" && source != "audit" && source != "poll" {
 			errs = append(errs, fmt.Errorf("unknown source %q", source))

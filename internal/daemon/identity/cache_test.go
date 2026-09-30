@@ -3,6 +3,7 @@ package identity
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -167,5 +168,39 @@ func TestAlertRingWrapUpdateAndDetachedStatus(t *testing.T) {
 	alerts[0].Attribution.Evidence[0] = "mutated"
 	if tr.Alerts()[0].Attribution.Evidence[0] == "mutated" {
 		t.Fatal("status exposed mutable graph data")
+	}
+}
+
+func TestCompleteLifecycleEvidenceUsesFixedLeaseWithoutLosingChecks(t *testing.T) {
+	for _, kind := range []string{"process.exec", "process.exit"} {
+		t.Run(kind, func(t *testing.T) {
+			tr, r, now, _ := trackerFixture(t)
+			reads := &countedReader{Reader: r}
+			tr.reader = reads
+			obs := observation(100, 1000)
+			obs.Kind = kind
+			obs.CgroupID = 10100
+			obs.NamespaceIDs = maps.Clone(tr.nodes[key{100, 1000}].ns)
+			initial := tr.nodes[key{100, 1000}].checkedAt
+			a := tr.Handle(t.Context(), obs)
+			if a.Confidence != "matched" || !a.FactsAt.Equal(initial) || !a.FactsValidUntil.Equal(initial.Add(FactFreshFor)) || reads.identities != 1 || reads.namespaces != 0 {
+				t.Fatalf("complete lifecycle extended/ignored lease: %+v reads=%+v", a, reads)
+			}
+			// A contradictory event requires fresh independent namespace evidence.
+			obs.NamespaceIDs["mnt"]++
+			if a := tr.Handle(t.Context(), obs); a.Confidence != "ambiguous" || reads.namespaces != 1 {
+				t.Fatalf("contradiction borrowed prior facts: %+v", a)
+			}
+			obs.NamespaceIDs = maps.Clone(tr.nodes[key{100, 1000}].ns)
+			r.set(100, 1, 1000, "0::/outside")
+			*now = initial.Add(FactFreshFor)
+			if a := tr.Handle(t.Context(), obs); a.Confidence != "ambiguous" || !a.Migrated {
+				t.Fatalf("expiry concealed migration: %+v", a)
+			}
+			r.set(100, 1, 9000, "0::/outside")
+			if a := tr.Handle(t.Context(), obs); a.Confidence != "unknown" || !tr.nodes[key{100, 1000}].reused {
+				t.Fatalf("complete lifecycle concealed reuse: %+v", a)
+			}
+		})
 	}
 }
