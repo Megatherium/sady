@@ -23,9 +23,13 @@ var trackedNamespaces = []string{"mnt", "pid", "net", "user", "uts", "ipc", "cgr
 
 // Namespaces returns the namespace links of a process, e.g. mnt:[4026531841].
 func Namespaces(pid int) (map[string]string, error) {
+	return (Reader{}).Namespaces(pid)
+}
+
+func (r Reader) Namespaces(pid int) (map[string]string, error) {
 	out := make(map[string]string, len(trackedNamespaces))
 	for _, ns := range trackedNamespaces {
-		target, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "ns", ns))
+		target, err := os.Readlink(filepath.Join(r.root(), strconv.Itoa(pid), "ns", ns))
 		if err != nil {
 			// One missing namespace is normal (older kernels, or a
 			// namespace that the pid cannot see).
@@ -80,30 +84,41 @@ func (c Credentials) String() string {
 
 // CredentialsOf reads the uid/gid lines of /proc/<pid>/status.
 func CredentialsOf(pid int) (Credentials, error) {
+	return (Reader{}).Credentials(pid)
+}
+
+func (r Reader) Credentials(pid int) (Credentials, error) {
 	var creds Credentials
-	f, err := os.Open(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+	b, err := r.read(pid, "status")
 	if err != nil {
 		return creds, err
 	}
-	defer f.Close()
-
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(strings.NewReader(string(b)))
+	seen := 0
 	for sc.Scan() {
 		line := sc.Text()
 		var dst *[4]int
 		switch {
 		case strings.HasPrefix(line, "Uid:"):
 			dst = &creds.UIDs
+			seen |= 1
 		case strings.HasPrefix(line, "Gid:"):
 			dst = &creds.GIDs
+			seen |= 2
 		default:
 			continue
 		}
 		fields := strings.Fields(strings.TrimSpace(line[len(strings.Fields(line)[0]):]))
+		if len(fields) != 4 {
+			return creds, fmt.Errorf("incomplete credentials: %q", line)
+		}
 		for i := 0; i < 4 && i < len(fields); i++ {
 			v, err := strconv.Atoi(fields[i])
 			if err != nil {
 				return creds, fmt.Errorf("parse %q: %w", line, err)
+			}
+			if v < 0 {
+				return creds, fmt.Errorf("negative credentials: %q", line)
 			}
 			dst[i] = v
 		}
@@ -111,13 +126,20 @@ func CredentialsOf(pid int) (Credentials, error) {
 	if err := sc.Err(); err != nil {
 		return creds, err
 	}
+	if seen != 3 {
+		return creds, fmt.Errorf("uid/gid lines missing for pid %d", pid)
+	}
 	return creds, nil
 }
 
 // CgroupOf returns the cgroup lines of a process as recorded in
 // /proc/<pid>/cgroup.
 func CgroupOf(pid int) (string, error) {
-	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cgroup"))
+	return (Reader{}).Cgroup(pid)
+}
+
+func (r Reader) Cgroup(pid int) (string, error) {
+	b, err := r.read(pid, "cgroup")
 	if err != nil {
 		return "", err
 	}
@@ -140,14 +162,16 @@ type MountEntry struct {
 // Mounts parses /proc/<pid>/mounts, which is the live kernel view of what a
 // process can actually see, including mounts the workload made itself.
 func Mounts(pid int) ([]MountEntry, error) {
-	f, err := os.Open(filepath.Join("/proc", strconv.Itoa(pid), "mounts"))
+	return (Reader{}).Mounts(pid)
+}
+
+func (r Reader) Mounts(pid int) ([]MountEntry, error) {
+	b, err := r.read(pid, "mounts")
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-
 	var out []MountEntry
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(strings.NewReader(string(b)))
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) < 4 {
@@ -173,6 +197,8 @@ func Mounts(pid int) ([]MountEntry, error) {
 func Targets(entries []MountEntry) map[string]MountEntry {
 	out := make(map[string]MountEntry, len(entries))
 	for _, e := range entries {
+		e.Options = append([]string(nil), e.Options...)
+		e.SuperOptions = append([]string(nil), e.SuperOptions...)
 		out[e.Target] = e
 	}
 	return out

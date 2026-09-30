@@ -111,6 +111,31 @@ type Report struct {
 	Subject  string    `json:"subject"`
 	Time     time.Time `json:"time"`
 	Findings []Finding `json:"findings"`
+	Scan     *Scan     `json:"scan,omitempty"`
+}
+
+// Scan records observation health separately from containment findings.
+// Complete applies to this live snapshot, not to short-lived or previously
+// escaped tasks outside its scope.
+type Scan struct {
+	IdentityVerified   bool          `json:"identity_verified"`
+	TaskCount          int           `json:"task_count"`
+	UnreadableTasks    int           `json:"unreadable_tasks"`
+	CensusUnreadable   int           `json:"census_unreadable"`
+	CensusStartedAt    time.Time     `json:"census_started_at,omitempty"`
+	CensusCapturedAt   time.Time     `json:"census_captured_at,omitempty"`
+	CensusValidUntil   time.Time     `json:"census_valid_until,omitempty"`
+	CensusTimedOut     bool          `json:"census_timed_out"`
+	CensusStale        bool          `json:"census_stale"`
+	CensusReason       string        `json:"census_reason,omitempty"`
+	Duration           time.Duration `json:"duration"`
+	TimedOut           bool          `json:"timed_out"`
+	Complete           bool          `json:"complete"`
+	Scope              string        `json:"scope"`
+	Reason             string        `json:"reason,omitempty"`
+	LastSuccess        time.Time     `json:"last_success,omitempty"`
+	BaselineCapturedAt time.Time     `json:"baseline_captured_at,omitempty"`
+	BaselineTrust      string        `json:"baseline_trust,omitempty"`
 }
 
 // Worst returns the highest severity present, and whether any finding exists.

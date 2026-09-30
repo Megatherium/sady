@@ -48,8 +48,8 @@ type Options struct {
 	// NoRun attaches to an already-running container instead of starting a
 	// new one.
 	NoRun bool
-	// Start may prepare, launch and bind a managed target. Bound targets leave
-	// containment decisions to the daemon.
+	// Start may prepare, launch and bind a managed target. Local breach action
+	// remains enabled until verified daemon interdiction takes ownership.
 	Start func(context.Context, engine.RunRequest) (StartResult, error)
 }
 
@@ -161,9 +161,10 @@ func (m *Monitor) Run(ctx context.Context) (Result, error) {
 		actionSev = s
 	}
 	acted := false
+	record := verify.NewRecord()
 
 	for {
-		rep, st, err := m.pass(ctx, target)
+		rep, st, err := m.pass(ctx, target, record)
 		if err != nil {
 			if errors.Is(err, engine.ErrNotFound) {
 				log.Warn("container no longer exists, stopping supervision", "name", m.opts.Spec.Name)
@@ -221,7 +222,7 @@ func (m *Monitor) Run(ctx context.Context) (Result, error) {
 
 	// Final inspection after exit so the recorded state reflects the last
 	// thing the workload actually did.
-	if final, _, err := m.pass(ctx, target); err == nil {
+	if final, _, err := m.pass(ctx, target, record); err == nil {
 		res.Passes++
 		res.LastReport = final
 		if worst, any := m.opts.Reporter.Pass(ctx, final); any && worst > res.Worst {
@@ -233,7 +234,7 @@ func (m *Monitor) Run(ctx context.Context) (Result, error) {
 }
 
 // pass inspects the container and runs the verifier over the result.
-func (m *Monitor) pass(ctx context.Context, target string) (finding.Report, engine.State, error) {
+func (m *Monitor) pass(ctx context.Context, target string, record *verify.Record) (finding.Report, engine.State, error) {
 	st, err := m.opts.Engine.Inspect(ctx, target)
 	if err != nil {
 		return finding.Report{}, engine.State{}, err
@@ -241,7 +242,7 @@ func (m *Monitor) pass(ctx context.Context, target string) (finding.Report, engi
 	if st.ID != target {
 		return finding.Report{}, engine.State{}, fmt.Errorf("inspected container ID %q differs from bound ID %q", st.ID, target)
 	}
-	rep := m.opts.Verifier.Verify(ctx, m.opts.Spec, st, m.opts.Clock())
+	rep := record.Verify(ctx, m.opts.Verifier, m.opts.Spec, st, m.opts.Clock())
 	return rep, st, nil
 }
 

@@ -26,6 +26,7 @@ import (
 	"github.com/sloth/sady/internal/engine/podman"
 	"github.com/sloth/sady/internal/harden"
 	"github.com/sloth/sady/internal/spec"
+	"github.com/sloth/sady/internal/verify"
 )
 
 const RendererVersion = "sady/harden-v1"
@@ -115,6 +116,7 @@ type BoundTarget struct {
 type TargetStatus struct {
 	BoundTarget
 	Coverage []source.Coverage `json:"coverage"`
+	Snapshot *PollStatus       `json:"snapshot,omitempty"`
 }
 
 type Status struct {
@@ -170,6 +172,10 @@ type Service struct {
 	prepareTTL         time.Duration
 	compactAtBytes     int64
 	sources            *source.Supervisor
+	policies           map[string]*spec.Spec
+	polls              map[string]*pollSlot
+	verifier           *verify.Verifier
+	pollRunning        bool
 }
 
 func New(c config.Config) *Service {
@@ -191,7 +197,12 @@ func newWithInventories(c config.Config, inventories map[string]engine.Inventory
 	for _, store := range c.Stores {
 		locks[store.ID] = make(chan struct{}, 1)
 	}
-	return &Service{Config: c, prepared: make(map[string]prepared), bindingAttempts: make(map[string]bindingAttempt), targets: make(map[string]BoundTarget), incidents: make(map[string]Incident), inventories: inventories, reconcileLocks: locks, pendingRemovals: make(map[string]map[string]struct{}), lastEventReconcile: make(map[string]time.Time), bootID: string(bytes.TrimSpace(bootID)), storeTimeout: timeout, prepareTTL: defaultPrepareTTL, compactAtBytes: compactGrowthBytes, sources: newSources(c)}
+	s := &Service{Config: c, prepared: make(map[string]prepared), bindingAttempts: make(map[string]bindingAttempt), targets: make(map[string]BoundTarget), incidents: make(map[string]Incident), inventories: inventories, reconcileLocks: locks, pendingRemovals: make(map[string]map[string]struct{}), lastEventReconcile: make(map[string]time.Time), bootID: string(bytes.TrimSpace(bootID)), storeTimeout: timeout, prepareTTL: defaultPrepareTTL, compactAtBytes: compactGrowthBytes, policies: make(map[string]*spec.Spec), polls: make(map[string]*pollSlot), verifier: verify.New()}
+	s.sources = newSources(c)
+	if err := s.sources.Register(&pollSource{service: s}); err != nil {
+		panic(err)
+	}
+	return s
 }
 
 func (s *Service) Handle(ctx context.Context, peer protocol.Peer, req protocol.Request) protocol.Response {
@@ -465,11 +476,12 @@ func (s *Service) bind(ctx context.Context, peer protocol.Peer, req protocol.Req
 	target.PolicyDigest, target.ArgsDigest, target.Renderer = p.policyDigest, p.argsDigest, RendererVersion
 	target.CommandDigest = commandDigest(st.CreateCommand)
 	s.mu.Lock()
-	if err := s.persist("target", target); err != nil {
+	if err := s.persist("target", targetRecord{BoundTarget: target, Policy: &p.spec}); err != nil {
 		s.mu.Unlock()
 		return protocol.Failure("storage_unavailable", err.Error())
 	}
 	s.targets[req.StoreID+":"+st.ID] = target
+	s.policies[req.StoreID+":"+st.ID] = &p.spec
 	delete(s.bindingAttempts, body.LaunchID)
 	s.mu.Unlock()
 	return protocol.Response{Version: protocol.Version, Data: target}
@@ -525,7 +537,9 @@ func (s *Service) status(storeID string, uid uint32) Status {
 		}
 		target.TargetRef = target.Key.String()
 		coverage := source.CoverageFor(statuses, source.Target{Ref: target.TargetRef, StoreID: target.Key.StoreID})
-		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage})
+		snapshot := s.pollStatusLocked(target, time.Now())
+		applyPollCoverage(coverage, snapshot, target.Phase == "monitoring" && s.pollRunning)
+		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage, Snapshot: snapshot})
 		if target.Phase == "monitoring" {
 			result.Binding = "active"
 			result.Coverage[0].Met = true

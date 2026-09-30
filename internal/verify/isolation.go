@@ -112,7 +112,7 @@ var CheckHostNamespaceLeak = CheckFunc{
 				continue
 			}
 			severity := finding.Critical
-			detail := "the container's init process is in the host's " + ns + " namespace (" + ours + "); containment has already failed"
+			detail := "an attributable container task is in the host's " + ns + " namespace (" + ours + "); containment has already failed"
 			if ns == "net" {
 				severity = finding.High
 				detail = "the container shares the host network namespace; that may be intentional, but it removes network isolation"
@@ -183,7 +183,8 @@ var CheckMountDrift = CheckFunc{
 		for _, m := range in.State.Mounts {
 			declared[cleanPath(m.Target)] = true
 		}
-		// The table as it was before the workload had a chance to change it.
+		// Capture only allows comparison after observation; it cannot
+		// establish what happened before the first scan.
 		for target := range in.BaselineMounts {
 			declared[target] = true
 		}
@@ -202,8 +203,8 @@ var CheckMountDrift = CheckFunc{
 			}
 			out = append(out, finding.Finding{
 				Severity: finding.High,
-				Title:    "mount appeared in the container after startup: " + target,
-				Detail:   "neither the engine nor the initial mount table had this target; the workload, or something using its privileges, created it. With a read-only rootfs that is a drift signal worth investigating",
+				Title:    "mount target absent from declared and captured tables: " + target,
+				Detail:   "this target is absent from the engine declaration and supplied observation baseline; investigate mount drift. A post-start baseline cannot certify safety before its capture",
 				Resource: target,
 				Evidence: map[string]string{"source": e.Source, "fstype": e.FSType, "options": strings.Join(e.Options, ",")},
 			})
@@ -243,4 +244,22 @@ func matchesAny(value string, ok []string) bool {
 		}
 	}
 	return false
+}
+
+// CheckUIDMapping reports drift from the captured init mapping. A different
+// map may indicate a nested user namespace; it is not proof of an escape.
+var CheckUIDMapping = CheckFunc{
+	CheckName: "boundary.uid_mapping", Cat: finding.CategoryBoundary,
+	Fn: func(_ context.Context, in Input) []finding.Finding {
+		if !in.State.Running {
+			return nil
+		}
+		if in.Host.UIDMap == "" {
+			return unverifiable(in.Host, "host UID mapping", true)
+		}
+		if in.BaselineUIDMap == "" || in.Host.UIDMap == in.BaselineUIDMap {
+			return nil
+		}
+		return []finding.Finding{{Severity: finding.High, Title: "task UID mapping differs from captured init mapping", Detail: "the host UID mapping changed or a child entered another user namespace; the capture is a post-start observation", Resource: "uid_map", Evidence: map[string]string{"pid": itoa(in.State.PID), "captured": in.BaselineUIDMap, "observed": in.Host.UIDMap}}}
+	},
 }

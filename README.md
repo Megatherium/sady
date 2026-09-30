@@ -46,6 +46,10 @@ strict `daemon` requirement in the workload spec to refuse that downgrade.
 The daemon journals bound identities and incident decisions in its configured
 `state_dir` and reconciles them with Podman after restart.
 Status reports source health, loss counters and per-target objective coverage.
+Snapshot polling checks live cgroup tasks (including threads) and verifiable
+live descendants by host PID and start time. Each target reports scan counts,
+unreadable tasks, timeout and last success. Its durable mount/UID baseline is
+explicitly a post-start observation; it cannot prove earlier containment.
 Event sensors and remote delivery are still pending, so requirements for those
 sources remain unmet. Continuous pre-execution coverage is always refused
 until a tested launch hook exists. Managed launches no longer use `--replace`;

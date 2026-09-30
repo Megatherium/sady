@@ -370,7 +370,7 @@ trigger at most one full store scan per five seconds; the five-second periodic
 scan processes queued hints and catches missed events. Binding failures remain
 visible in status. The source supervisor now reports source attach evidence,
 health, scope and losses, plus coverage per registered target and objective.
-Host adapters are not implemented yet, so built-in event-time, canary and
+Snapshot polling is implemented; event adapters are not, so event-time, canary and
 remote-delivery requirements still refuse launch. Continuous pre-execution
 coverage remains unavailable. Configuring a preferred source, canary or
 collector does not advertise active coverage.
@@ -435,9 +435,9 @@ One `sady daemon` process runs on the host. `sady run` remains the workload
 launcher and CLI reporter. In the current slice, the CLI owns breach actions
 for every target it supervises. The verified interdiction slice transfers
 ownership for bound targets to the daemon while removing the CLI action in the
-same change. The daemon owns the Unix socket and target registry now; host
-sensors, per-target polling, findings and remote delivery follow in later
-slices. Podman remains the authority for container lifecycle facts. The
+same change. The daemon owns the Unix socket, target registry and read-only
+snapshot polling now; event sensors and remote delivery follow in later
+slices. Snapshot findings go to its structured log. Podman remains the authority for container lifecycle facts. The
 collector is an independent service; the daemon cannot configure its deadman
 alert from the host it watches.
 
@@ -526,8 +526,9 @@ Status preserves poll and event mechanisms separately for each objective,
 including unhealthy or disagreeing alternatives. A successful poll never
 satisfies an event-time requirement. Scope must include the target store and
 process/object event coverage requires independent attribution. That identity
-layer is a later task, so Podman binding currently leaves target attribution
-unavailable. Prepare checks live coverage and strict bind rechecks it after
+layer is a later task, so Podman binding leaves event attribution unavailable.
+Poll coverage instead requires a fresh, complete target scan with PID/start-time
+checks and live membership evidence. Prepare checks live coverage and strict bind rechecks it after
 launch. Findings and action decisions remain separate from source health.
 
 ### Data contracts
@@ -609,13 +610,69 @@ and bound inspect/proc time. A slow target must not stall other targets or
 heartbeats. Each pass reports the number of tasks found, tasks unreadable,
 scan duration, and the last successful scan time.
 
-The current `verify.Verifier` stores its first observed mount table. Move
-baseline ownership to the target registry, give it a capture timestamp and
-trust level, and feed immutable snapshots into pure checks. The first
-post-start snapshot is only a baseline for *later* drift. It cannot certify
-what happened before capture. Never share a mutable verifier baseline across
-targets. Extend host probing to all attributable tasks while retaining the
-existing init-process checks for compatibility with `sady verify`.
+`verify.Verifier` now owns reusable checks without target state. A separate
+`verify.Record` belongs to each target incarnation and serializes its passes.
+The monitor creates a fresh record per run; `sady verify` creates a one-shot
+record and retains its inspect and init boundary checks while also scanning
+other attributable tasks. No reusable verifier carries a mutable baseline.
+
+The daemon persists the prepared policy with the binding and journals the
+first observed init PID/start ticks and mount/UID mapping capture before
+publishing it. Compaction and restart preserve that capture. Its trust is
+`post_start_observation`, with a timestamp: it detects later drift and cannot
+certify what happened before capture. A PID reused after capture makes the
+scan incomplete and its process facts are discarded. Old journal bindings
+without a prepared policy remain reconciled but report polling unavailable;
+the daemon does not reconstruct policy from a rootless store's claims.
+
+The poll source probes a real host proc identity, starts four workers, and
+coalesces overdue passes in a scheduler that rotates targets every 250 ms.
+Each tick that reserves workers captures one immutable proc census for that
+batch. Identities, cgroups, child links and a sorted cgroup path index are
+shared across its target scans; each target reads only its candidate tasks.
+Ticks with no eligible targets or worker capacity do not census the host.
+Capture has a separate three-second budget. A census expires three seconds
+after completion (at most six seconds from the start of a bounded capture).
+Both scan entry and completion check expiry; an expired census discards task
+facts, reports staleness, and cannot advance successful coverage. Live identity,
+cgroup and lineage rechecks still run against every shared snapshot.
+There is no per-target backlog or goroutine. Store inspection has the same
+ten-second deadline as other store calls, and each proc scan has a three-second
+context budget, checked between bounded kernel reads and census operations.
+The proc budget is cooperative: an in-flight kernel read must return before
+cancellation can be observed. Proc files are capped at 1 MiB, the census at
+32,768 task IDs, and observed facts at 1,024 tasks / 16 MiB per scan. Hitting a
+limit reports an incomplete scan, never successful coverage. Slow inspection
+and probing run outside the registry lock; status stays available.
+
+The census includes threads via `/proc/<pid>/task`. Membership requires exact
+non-root cgroup controller paths or their subtrees, plus init-anchored live
+parent relationships whose PID/start ticks are rechecked around observation.
+Task PID/start ticks and cgroup are checked before and after field reads; an
+unstable task is unreadable and its facts are discarded. Namespace comparisons,
+credentials, UID mapping and mount drift checks run for every observed task.
+The scope is a live snapshot, not an event attribution graph: reparented tasks
+outside the cgroup and short-lived crossings may be missed. Historical lineage
+and migrated thread attribution remain part of the process identity task.
+
+`status.targets[].snapshot` reports task count, attributable unreadable count,
+unreadable census entries, census start/capture/expiry timestamps and reason,
+census timeout/staleness, duration, timeout, completeness, identity validation,
+last successful scan and baseline capture provenance. Last success advances
+only on a complete pass; partial reads and timeouts retain the previous value.
+A stopped scheduler, stale scan or uncertain target removes poll coverage.
+Successful polling cannot satisfy event-time requirements. Target findings are
+logged, while the control socket carries bounded counts and worst severity.
+Daemon polling performs no containment actions; the local monitor remains the
+single actor until the verified interdiction handoff.
+
+`boundary.uid_mapping` aggregates drift into one High finding per scan with
+a task count and up to eight PID/start-time samples. A legitimate nested user
+namespace (`unshare -U`) can change this mapping; this check alone does not prove
+escape. Setting `monitor.action_severity: high` with a breach action includes
+this finding and can terminate that workload. The default Critical threshold
+does not act on mapping drift alone. Lineage walks have a census-sized hop
+limit even if PPID hints form a cycle.
 
 ### Durability, coverage and decisions
 

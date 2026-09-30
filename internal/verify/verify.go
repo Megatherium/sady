@@ -9,7 +9,6 @@ package verify
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/sloth/sady/internal/engine"
@@ -41,6 +40,7 @@ type Host struct {
 	Mounts []hostproc.MountEntry
 	// Cgroup is /proc/<pid>/cgroup of the container init process.
 	Cgroup string
+	UIDMap string
 }
 
 // Check evaluates one containment invariant.
@@ -88,26 +88,20 @@ type Input struct {
 	Spec  spec.Spec
 	State engine.State
 	Host  Host
-	// BaselineMounts is the mount table observed on the first pass of this
-	// run. Bind mounts are reported by the kernel under their real path, so
-	// a target that is merely part of the engine's own set can only be told
-	// apart from a mount the workload created by comparing against what was
-	// there to begin with.
+	// BaselineMounts is supplied by the target record. A post-start capture
+	// only detects later drift; it says nothing about safety before capture.
 	BaselineMounts map[string]hostproc.MountEntry
+	BaselineUIDMap string
 	// Now is the evaluation time, injected so reports are reproducible.
 	Now time.Time
 }
 
-// Verifier runs a set of checks over one observed container. It is stateful
-// only in that it remembers the first mount table it saw, which is what makes
-// runtime mount drift detectable.
+// Verifier owns pure checks and a probing dependency. Target state belongs
+// to Record, so one verifier can be reused across unrelated targets.
 type Verifier struct {
 	checks []Check
 	// Prober observes host-side state; nil means no host probing.
 	Prober Prober
-
-	mu       sync.Mutex
-	baseline map[string]hostproc.MountEntry
 }
 
 // New returns a Verifier with the standard check set.
@@ -115,43 +109,29 @@ func New() *Verifier {
 	return &Verifier{checks: DefaultChecks(), Prober: ProcProber{}}
 }
 
-// Baseline returns the mount table recorded on the first successful probe.
-func (v *Verifier) Baseline() map[string]hostproc.MountEntry {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.baseline
-}
-
 // WithChecks returns a copy of the Verifier with a custom check set.
 func (v *Verifier) WithChecks(checks ...Check) *Verifier {
-	return &Verifier{checks: checks, Prober: v.Prober, baseline: v.baseline}
+	return &Verifier{checks: append([]Check(nil), checks...), Prober: v.Prober}
 }
 
 // WithProber returns a copy of the Verifier using a different host prober.
 func (v *Verifier) WithProber(p Prober) *Verifier {
-	return &Verifier{checks: v.checks, Prober: p, baseline: v.baseline}
+	return &Verifier{checks: v.checks, Prober: p}
 }
 
 // Checks returns the registered checks.
-func (v *Verifier) Checks() []Check { return v.checks }
+func (v *Verifier) Checks() []Check { return append([]Check(nil), v.checks...) }
 
 // Verify runs every check and returns the findings, worst first.
 func (v *Verifier) Verify(ctx context.Context, s spec.Spec, st engine.State, now time.Time) finding.Report {
-	in := Input{Spec: s, State: st, Now: now}
-	if v.Prober != nil && st.PID > 0 && st.Running {
-		in.Host = v.Prober.Observe(st.PID)
-		if len(in.Host.Mounts) > 0 {
-			v.mu.Lock()
-			if v.baseline == nil {
-				v.baseline = hostproc.Targets(in.Host.Mounts)
-			}
-			in.BaselineMounts = v.baseline
-			v.mu.Unlock()
-		}
-	}
-	rep := finding.Report{Subject: st.Name, Time: now}
+	return NewRecord().Verify(ctx, v, s, st, now)
+}
+
+// Evaluate runs checks without probing, launching, retaining state or acting.
+func (v *Verifier) Evaluate(ctx context.Context, in Input) finding.Report {
+	rep := finding.Report{Subject: in.State.Name, Time: in.Now}
 	if rep.Subject == "" {
-		rep.Subject = s.Name
+		rep.Subject = in.Spec.Name
 	}
 	for _, c := range v.checks {
 		rep.Findings = append(rep.Findings, c.Run(ctx, in)...)
@@ -182,6 +162,7 @@ func DefaultChecks() []Check {
 		CheckHostNamespaceLeak,
 		CheckHostCredentials,
 		CheckMountDrift,
+		CheckUIDMapping,
 		CheckLiveness,
 	}
 }

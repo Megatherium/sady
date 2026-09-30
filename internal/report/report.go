@@ -132,6 +132,9 @@ func (r *Reporter) Pass(ctx context.Context, rep finding.Report) (finding.Severi
 	if _, line := r.summaryLine(rep, worst, any); line != "" {
 		fmt.Fprintf(r.opts.Summary, "pass %d %s\n", pass, line)
 	}
+	if rep.Scan != nil {
+		writeScan(r.opts.Summary, rep.Scan)
+	}
 	return worst, any
 }
 
@@ -193,6 +196,11 @@ func JSON(w io.Writer, rep finding.Report) error {
 
 // Text renders a report as a plain-text block, for humans reading a log.
 func Text(w io.Writer, rep finding.Report) error {
+	if rep.Scan != nil {
+		if err := writeScan(w, rep.Scan); err != nil {
+			return err
+		}
+	}
 	for _, f := range rep.BySeverity(finding.Info) {
 		if _, err := fmt.Fprintf(w, "[%s] %s %s: %s\n", strings.ToUpper(f.Severity.String()), f.Category, f.Check, f.Title); err != nil {
 			return err
@@ -216,6 +224,16 @@ func Text(w io.Writer, rep finding.Report) error {
 		}
 	}
 	return nil
+}
+
+func writeScan(w io.Writer, s *finding.Scan) error {
+	if !s.CensusCapturedAt.IsZero() {
+		if _, err := fmt.Fprintf(w, "census: started_at=%s captured_at=%s valid_until=%s stale=%t timeout=%t reason=%s\n", s.CensusStartedAt.Format(time.RFC3339Nano), s.CensusCapturedAt.Format(time.RFC3339Nano), s.CensusValidUntil.Format(time.RFC3339Nano), s.CensusStale, s.CensusTimedOut, s.CensusReason); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintf(w, "scan: scope=%s tasks=%d unreadable=%d census_unreadable=%d duration=%s timeout=%t complete=%t last_success=%s baseline=%s captured_at=%s\n", s.Scope, s.TaskCount, s.UnreadableTasks, s.CensusUnreadable, s.Duration, s.TimedOut, s.Complete, s.LastSuccess.Format(time.RFC3339Nano), s.BaselineTrust, s.BaselineCapturedAt.Format(time.RFC3339Nano))
+	return err
 }
 
 func joinComma(parts []string) string { return strings.Join(parts, " ") }

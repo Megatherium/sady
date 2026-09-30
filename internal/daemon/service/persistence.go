@@ -15,11 +15,23 @@ import (
 	"github.com/sloth/sady/internal/engine"
 	"github.com/sloth/sady/internal/engine/podman"
 	"github.com/sloth/sady/internal/spec"
+	"github.com/sloth/sady/internal/verify"
 )
 
 const maxFinalizedTargets = 256
 const finalizedRetention = 7 * 24 * time.Hour
 const compactGrowthBytes = 8 << 20
+
+// Policy is stored atomically with the verified binding. Old target records
+// remain readable but cannot be polled without their operator-prepared policy.
+type targetRecord struct {
+	BoundTarget
+	Policy *spec.Spec `json:"policy,omitempty"`
+}
+type pollRecord struct {
+	Key   TargetKey          `json:"key"`
+	State verify.RecordState `json:"state"`
+}
 
 type preparedRecord struct {
 	ID           string    `json:"id"`
@@ -148,6 +160,9 @@ func (s *Service) persist(kind string, value any) error {
 	if s.journal == nil {
 		return nil
 	}
+	if target, ok := value.(BoundTarget); ok && kind == "target" {
+		value = targetRecord{BoundTarget: target, Policy: s.policies[target.Key.StoreID+":"+target.Key.ContainerID]}
+	}
 	return s.journal.Append(kind, value)
 }
 
@@ -215,8 +230,13 @@ func (s *Service) snapshotLocked() ([]store.Record, error) {
 		}
 	}
 	for _, id := range orderedKeys(s.targets) {
-		if err := add("target", s.targets[id]); err != nil {
+		if err := add("target", targetRecord{BoundTarget: s.targets[id], Policy: s.policies[id]}); err != nil {
 			return nil, err
+		}
+		if slot := s.polls[id]; slot != nil && slot.durable.Init.PID > 0 {
+			if err := add("poll_baseline", pollRecord{Key: s.targets[id].Key, State: slot.durable}); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, id := range orderedKeys(s.incidents) {
@@ -263,19 +283,34 @@ func (s *Service) replay(records []store.Record) error {
 			delete(pending, value.LaunchID)
 			s.failures = append(s.failures, value)
 		case "target":
-			var value BoundTarget
+			var value targetRecord
 			if err := decodeRecord(record.Data, &value); err != nil {
 				return err
 			}
 			delete(pending, value.Key.LaunchID)
 			delete(s.prepared, value.Key.LaunchID)
-			s.targets[value.Key.StoreID+":"+value.Key.ContainerID] = value
+			key := value.Key.StoreID + ":" + value.Key.ContainerID
+			s.targets[key] = value.BoundTarget
+			s.policies[key] = value.Policy
+		case "poll_baseline":
+			var value pollRecord
+			if err := decodeRecord(record.Data, &value); err != nil {
+				return err
+			}
+			key := value.Key.StoreID + ":" + value.Key.ContainerID
+			if target, ok := s.targets[key]; !ok || !sameTargetKey(target.Key, value.Key) {
+				return fmt.Errorf("poll baseline has no matching target")
+			}
+			s.polls[key] = newPollSlot(verify.RestoreRecord(value.State))
+			s.polls[key].durable = value.State
 		case "target_delete":
 			var value targetDelete
 			if err := decodeRecord(record.Data, &value); err != nil {
 				return err
 			}
 			delete(s.targets, value.StoreID+":"+value.ContainerID)
+			delete(s.policies, value.StoreID+":"+value.ContainerID)
+			delete(s.polls, value.StoreID+":"+value.ContainerID)
 		case "incident":
 			var value Incident
 			if err := decodeRecord(record.Data, &value); err != nil {
@@ -349,6 +384,8 @@ func (s *Service) pruneFinalizedLocked(now time.Time) error {
 				return err
 			}
 			delete(s.targets, entry.key)
+			delete(s.policies, entry.key)
+			delete(s.polls, entry.key)
 		}
 	}
 	return nil

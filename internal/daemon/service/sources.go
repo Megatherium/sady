@@ -18,7 +18,6 @@ func newSources(c config.Config) *source.Supervisor {
 	for _, name := range []string{"ebpf", "external_sensor", "audit"} {
 		register(name, source.Capability{Objective: source.EventTime, Mode: source.Event, NeedsAttribution: true}, source.Capability{Objective: source.Denials, Mode: source.Event, NeedsAttribution: true})
 	}
-	register("poll", source.Capability{Objective: source.Namespaces, Mode: source.Poll, NeedsAttribution: true}, source.Capability{Objective: source.Credentials, Mode: source.Poll, NeedsAttribution: true}, source.Capability{Objective: source.Mounts, Mode: source.Poll, NeedsAttribution: true})
 	if c.Canary.Enabled {
 		register("canary", source.Capability{Objective: source.Canary, Mode: source.Event, NeedsAttribution: true})
 	}
