@@ -1,0 +1,74 @@
+package service
+
+import (
+	"strings"
+
+	"github.com/sloth/sady/internal/daemon/config"
+	"github.com/sloth/sady/internal/daemon/source"
+	"github.com/sloth/sady/internal/spec"
+)
+
+func newSources(c config.Config) *source.Supervisor {
+	s := source.New(source.Options{})
+	register := func(name string, caps ...source.Capability) {
+		if err := s.Register(source.Unavailable(name, name+" adapter is not implemented", caps...)); err != nil {
+			panic(err) // Static internal catalog; invalid registrations are a code bug.
+		}
+	}
+	for _, name := range []string{"ebpf", "external_sensor", "audit"} {
+		register(name, source.Capability{Objective: source.EventTime, Mode: source.Event, NeedsAttribution: true}, source.Capability{Objective: source.Denials, Mode: source.Event, NeedsAttribution: true})
+	}
+	register("poll", source.Capability{Objective: source.Namespaces, Mode: source.Poll, NeedsAttribution: true}, source.Capability{Objective: source.Credentials, Mode: source.Poll, NeedsAttribution: true}, source.Capability{Objective: source.Mounts, Mode: source.Poll, NeedsAttribution: true})
+	if c.Canary.Enabled {
+		register("canary", source.Capability{Objective: source.Canary, Mode: source.Event, NeedsAttribution: true})
+	}
+	if c.Sources.NftManage {
+		register("network", source.Capability{Objective: source.Egress, Mode: source.Event, NeedsAttribution: true})
+	}
+	if c.Collector.URL != "" {
+		register("collector", source.Capability{Objective: source.RemoteDelivery, Mode: source.Delivery})
+	}
+	return s
+}
+
+func (s *Service) evaluate(r spec.DaemonRequirements, bindingReady bool, bindingReason string, target source.Target) ([]Requirement, []string) {
+	return evaluateCoverage(r, bindingReady, bindingReason, s.sources.Coverage(target))
+}
+
+func evaluateCoverage(r spec.DaemonRequirements, bindingReady bool, bindingReason string, coverage []source.Coverage) ([]Requirement, []string) {
+	checks, _ := evaluate(r, bindingReady, bindingReason)
+	for i := range checks {
+		name := checks[i].Name
+		if name == "daemon_binding" || name == "continuous_events" {
+			continue // Pre-execution identity hook remains a separate requirement.
+		}
+		mode := source.Event
+		if name == source.RemoteDelivery {
+			mode = source.Delivery
+		}
+		checks[i].Reason = "no healthy source with required scope and attribution"
+		var mechanisms []string
+		for _, row := range coverage {
+			if row.Objective != name {
+				continue
+			}
+			checks[i].Met = row.Met(mode)
+			for _, m := range row.Mechanisms {
+				if m.Mode == mode && m.Met {
+					mechanisms = append(mechanisms, m.Source)
+				}
+			}
+		}
+		if checks[i].Met {
+			checks[i].Mechanism, checks[i].Reason = strings.Join(mechanisms, ", "), ""
+		}
+	}
+	var missing []string
+	required := map[string]bool{"daemon_binding": r.Required, "event_time": r.EventTime, "canary_attribution": r.CanaryAttribution, "remote_delivery": r.RemoteDelivery, "continuous_events": r.ContinuousEvents}
+	for _, check := range checks {
+		if required[check.Name] && !check.Met {
+			missing = append(missing, check.Name)
+		}
+	}
+	return checks, missing
+}

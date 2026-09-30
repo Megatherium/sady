@@ -20,6 +20,7 @@ import (
 
 	"github.com/sloth/sady/internal/daemon/config"
 	"github.com/sloth/sady/internal/daemon/protocol"
+	"github.com/sloth/sady/internal/daemon/source"
 	"github.com/sloth/sady/internal/daemon/store"
 	"github.com/sloth/sady/internal/engine"
 	"github.com/sloth/sady/internal/engine/podman"
@@ -111,15 +112,21 @@ type BoundTarget struct {
 	FinalizedAt    time.Time     `json:"finalized_at,omitempty"`
 }
 
+type TargetStatus struct {
+	BoundTarget
+	Coverage []source.Coverage `json:"coverage"`
+}
+
 type Status struct {
 	StoreID         string           `json:"store_id,omitempty"`
 	Binding         string           `json:"binding"`
 	Coverage        []Requirement    `json:"coverage"`
-	Targets         []BoundTarget    `json:"targets,omitempty"`
+	Targets         []TargetStatus   `json:"targets,omitempty"`
 	Unbound         []BindingFailure `json:"unbound,omitempty"`
 	Incidents       []Incident       `json:"incidents,omitempty"`
 	RecoveryWarning string           `json:"recovery_warning,omitempty"`
 	Journal         JournalHealth    `json:"journal"`
+	Sources         []source.Status  `json:"sources"`
 }
 
 type BindingFailure struct {
@@ -162,6 +169,7 @@ type Service struct {
 	storeTimeout       time.Duration
 	prepareTTL         time.Duration
 	compactAtBytes     int64
+	sources            *source.Supervisor
 }
 
 func New(c config.Config) *Service {
@@ -183,7 +191,7 @@ func newWithInventories(c config.Config, inventories map[string]engine.Inventory
 	for _, store := range c.Stores {
 		locks[store.ID] = make(chan struct{}, 1)
 	}
-	return &Service{Config: c, prepared: make(map[string]prepared), bindingAttempts: make(map[string]bindingAttempt), targets: make(map[string]BoundTarget), incidents: make(map[string]Incident), inventories: inventories, reconcileLocks: locks, pendingRemovals: make(map[string]map[string]struct{}), lastEventReconcile: make(map[string]time.Time), bootID: string(bytes.TrimSpace(bootID)), storeTimeout: timeout, prepareTTL: defaultPrepareTTL, compactAtBytes: compactGrowthBytes}
+	return &Service{Config: c, prepared: make(map[string]prepared), bindingAttempts: make(map[string]bindingAttempt), targets: make(map[string]BoundTarget), incidents: make(map[string]Incident), inventories: inventories, reconcileLocks: locks, pendingRemovals: make(map[string]map[string]struct{}), lastEventReconcile: make(map[string]time.Time), bootID: string(bytes.TrimSpace(bootID)), storeTimeout: timeout, prepareTTL: defaultPrepareTTL, compactAtBytes: compactGrowthBytes, sources: newSources(c)}
 }
 
 func (s *Service) Handle(ctx context.Context, peer protocol.Peer, req protocol.Request) protocol.Response {
@@ -225,6 +233,9 @@ func (s *Service) Handle(ctx context.Context, peer protocol.Peer, req protocol.R
 		if req.Method == "reprobe" {
 			if len(req.Payload) != 0 {
 				return protocol.Failure("malformed_request", "reprobe takes no payload")
+			}
+			if err := s.sources.Reprobe(ctx); err != nil {
+				return protocol.Response{Version: protocol.Version, Error: &protocol.Error{Code: "source_reprobe_failed", Message: err.Error()}, Data: s.status("", peer.UID)}
 			}
 			return protocol.Response{Version: protocol.Version, Data: s.status("", peer.UID)}
 		}
@@ -330,7 +341,7 @@ func (s *Service) prepare(ctx context.Context, peer protocol.Peer, req protocol.
 		}
 	}
 	requirements := s.Config.EffectiveRequirements(completed.Daemon)
-	checks, missing := evaluate(requirements, bindingReady, bindingReason)
+	checks, missing := s.evaluate(requirements, bindingReady, bindingReason, source.Target{StoreID: req.StoreID})
 	result := PrepareResult{StoreID: req.StoreID, EffectiveRequirements: requirements, Requirements: checks, Missing: missing, Disposition: "local_only"}
 	if config.Strict(requirements) && len(missing) != 0 {
 		result.Disposition = "refused"
@@ -444,6 +455,11 @@ func (s *Service) bind(ctx context.Context, peer protocol.Peer, req protocol.Req
 	if gap < 0 {
 		return s.rejectBind(req.StoreID, body, "identity_incomplete", "container start time is in the future")
 	}
+	requirements := s.Config.EffectiveRequirements(p.spec.Daemon)
+	_, missing := s.evaluate(requirements, true, "", source.Target{StoreID: req.StoreID})
+	if config.Strict(requirements) && len(missing) > 0 {
+		return s.rejectBind(req.StoreID, body, "coverage_unavailable", "strict coverage requirements became unmet before binding")
+	}
 	target := BoundTarget{Key: TargetKey{BootID: s.bootID, StoreID: req.StoreID, ContainerID: st.ID, LaunchID: body.LaunchID, StartedAt: st.StartedAt}, Name: st.Name, InitPID: st.PID, CgroupPath: st.CgroupPath, BoundAt: now, StartToBindGap: gap, Phase: "monitoring"}
 	target.TargetRef = target.Key.String()
 	target.PolicyDigest, target.ArgsDigest, target.Renderer = p.policyDigest, p.argsDigest, RendererVersion
@@ -489,13 +505,14 @@ func hexID(id string, size int) bool {
 	return true
 }
 
-func (s *Service) coverage() []Requirement {
-	checks, _ := evaluate(spec.DaemonRequirements{Required: true, EventTime: true, CanaryAttribution: true, RemoteDelivery: true, ContinuousEvents: true}, false, "binding is evaluated per configured store")
+func (s *Service) coverage(storeID string, statuses []source.Status) []Requirement {
+	checks, _ := evaluateCoverage(spec.DaemonRequirements{Required: true, EventTime: true, CanaryAttribution: true, RemoteDelivery: true, ContinuousEvents: true}, false, "binding is evaluated per configured store", source.CoverageFor(statuses, source.Target{StoreID: storeID}))
 	return checks
 }
 
 func (s *Service) status(storeID string, uid uint32) Status {
-	result := Status{StoreID: storeID, Binding: "no active bound target", Coverage: s.coverage(), RecoveryWarning: s.recoveryWarning, Journal: s.journalHealth()}
+	statuses := s.sources.Status()
+	result := Status{StoreID: storeID, Binding: "no active bound target", Coverage: s.coverage(storeID, statuses), RecoveryWarning: s.recoveryWarning, Journal: s.journalHealth(), Sources: statuses}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, target := range s.targets {
@@ -507,7 +524,8 @@ func (s *Service) status(storeID string, uid uint32) Status {
 			continue
 		}
 		target.TargetRef = target.Key.String()
-		result.Targets = append(result.Targets, target)
+		coverage := source.CoverageFor(statuses, source.Target{Ref: target.TargetRef, StoreID: target.Key.StoreID})
+		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage})
 		if target.Phase == "monitoring" {
 			result.Binding = "active"
 			result.Coverage[0].Met = true
@@ -656,6 +674,13 @@ func (s *Service) observeEvent(ctx context.Context, storeID string, event engine
 // Run keeps bound targets under independent reconciliation after client exit.
 func (s *Service) Run(ctx context.Context) {
 	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		if err := s.sources.Run(ctx); err != nil {
+			slog.Error("source supervisor stopped", "error", err)
+		}
+	}()
 	for _, store := range s.Config.Stores {
 		storeID := store.ID
 		workers.Add(1)

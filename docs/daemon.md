@@ -368,9 +368,12 @@ timestamp under `journal.recovery`; it clears on the next clean daemon startup.
 Remove events for bound IDs
 trigger at most one full store scan per five seconds; the five-second periodic
 scan processes queued hints and catches missed events. Binding failures remain
-visible in status. Source adapters are not yet active, so event-time, canary
-and remote-delivery requirements still refuse launch. Continuous pre-execution
-coverage remains unavailable.
+visible in status. The source supervisor now reports source attach evidence,
+health, scope and losses, plus coverage per registered target and objective.
+Host adapters are not implemented yet, so built-in event-time, canary and
+remote-delivery requirements still refuse launch. Continuous pre-execution
+coverage remains unavailable. Configuring a preferred source, canary or
+collector does not advertise active coverage.
 
 Every daemon store inventory operation has a ten-second deadline, covering
 the complete managed-container scan rather than each individual Podman
@@ -495,6 +498,38 @@ implement them; `Source` exposes `Probe`, `Start`, `Health` and `Stop`;
 adapters under `source/` (audit, eBPF, fanotify, network, external sensor).
 The core should be testable with recorded inspect snapshots and event traces.
 
+The implemented supervisor registers one adapter per mechanism (at most 32),
+and owns independent lifecycle/health workers. `Probe` establishes availability
+and measured scope; only `Start` returning real attach/test evidence and an
+exit channel can establish active coverage. Its context bounds attachment;
+the adapter owns subsequent workers and `Stop` must cancel and join them.
+Probe, attach, health and stop calls each have a ten-second context limit.
+Failed stop prevents a second attachment until the original worker can be
+joined. Operator `reprobe` performs a fresh stop/probe/attach cycle.
+
+Health is checked every five seconds and expires after fifteen seconds, even
+between timer ticks. An idle event stream may remain healthy when explicit
+health checks succeed. Worker exit changes coverage independently of a slow
+health call; a late health result cannot rearm an exited source.
+
+Each adapter has a 128-observation ingress queue and the shared downstream
+queue also holds 128 observations. Emit never waits for consumers. Overflow,
+invalid observations and sensor loss notifications disarm that source's
+coverage immediately. Sensor counters are also checked during health polling.
+A healthy heartbeat cannot erase loss: the adapter must report a verified
+resynchronization after the gap, or complete a fresh attachment. Cumulative
+loss counts remain visible after recovery; recovered current coverage does not
+prove the missing interval was observed. Old health samples cannot acknowledge
+newer loss, and callbacks from a previous attachment are rejected.
+
+Status preserves poll and event mechanisms separately for each objective,
+including unhealthy or disagreeing alternatives. A successful poll never
+satisfies an event-time requirement. Scope must include the target store and
+process/object event coverage requires independent attribution. That identity
+layer is a later task, so Podman binding currently leaves target attribution
+unavailable. Prepare checks live coverage and strict bind rechecks it after
+launch. Findings and action decisions remain separate from source health.
+
 ### Data contracts
 
 The versioned socket API has `prepare`, `bind`, `status`, `reprobe`, `reset`
@@ -533,7 +568,11 @@ type Attribution struct {
 }
 ```
 
-The source never invents a target ID. `Observation` retains its raw evidence
+The source never invents a target ID. The supervisor stamps source name,
+daemon-run ID, attachment session, ingress sequence and receive time; the
+resulting ingress ID stays unique across restarts. Adapters may supply native
+event IDs and raw evidence, but cannot override provenance or attribution.
+`Observation` retains its raw evidence
 and source sequence so a late process scan can improve attribution, but only
 the attributed record enters a target's correlation window. Unknown events
 remain host alerts and can be revisited within a bounded retention period.
