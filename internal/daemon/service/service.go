@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/sloth/sady/internal/daemon/config"
+	ruleeval "github.com/sloth/sady/internal/daemon/evaluate"
 	"github.com/sloth/sady/internal/daemon/identity"
 	"github.com/sloth/sady/internal/daemon/protocol"
 	"github.com/sloth/sady/internal/daemon/source"
@@ -26,6 +27,7 @@ import (
 	"github.com/sloth/sady/internal/engine"
 	"github.com/sloth/sady/internal/engine/podman"
 	"github.com/sloth/sady/internal/harden"
+	"github.com/sloth/sady/internal/hostproc"
 	"github.com/sloth/sady/internal/spec"
 	"github.com/sloth/sady/internal/verify"
 )
@@ -119,6 +121,7 @@ type TargetStatus struct {
 	Coverage    []source.Coverage     `json:"coverage"`
 	Snapshot    *PollStatus           `json:"snapshot,omitempty"`
 	Attribution identity.TargetHealth `json:"attribution"`
+	Evaluation  ruleeval.Status       `json:"evaluation"`
 }
 
 type Status struct {
@@ -183,6 +186,12 @@ type Service struct {
 	identities         *identity.Tracker
 	lastIdentityCensus time.Time
 	identityScans      chan identityScan
+	rules              *ruleeval.Reducer
+	hostNamespaces     map[string]uint64
+	hostReferenceAt    time.Time
+	hostReferenceUntil time.Time
+	readHostNamespaces func(int) (map[string]string, error)
+	candidateLatches   map[string]string
 }
 
 func New(c config.Config) *Service {
@@ -208,6 +217,10 @@ func newWithInventories(c config.Config, inventories map[string]engine.Inventory
 	s.sources = newSources(c)
 	s.identities = identity.New(s.bootID, nil, nil)
 	s.identityScans = make(chan identityScan, 1)
+	s.rules = ruleeval.New(nil)
+	s.candidateLatches = map[string]string{}
+	s.readHostNamespaces = (hostproc.Reader{}).Namespaces
+	s.refreshHostNamespaceReference(time.Now())
 	if err := s.sources.Register(&pollSource{service: s}); err != nil {
 		panic(err)
 	}
@@ -553,7 +566,7 @@ func (s *Service) status(storeID string, uid uint32) Status {
 		coverage := source.CoverageFor(statuses, source.Target{Ref: target.TargetRef, StoreID: target.Key.StoreID, AttributionReady: attribution.Ready && target.Phase == "monitoring"})
 		snapshot := s.pollStatusLocked(target, time.Now())
 		applyPollCoverage(coverage, snapshot, target.Phase == "monitoring" && s.pollRunning)
-		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage, Snapshot: snapshot, Attribution: attribution})
+		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage, Snapshot: snapshot, Attribution: attribution, Evaluation: s.rules.Status(target.Key.String())})
 		if target.Phase == "monitoring" {
 			result.Binding = "active"
 			result.Coverage[0].Met = true
@@ -578,6 +591,8 @@ func (s *Service) status(storeID string, uid uint32) Status {
 		if !ok || (uid != 0 && store.OwnerUID != uid) {
 			continue
 		}
+		incident.Candidate = nil // raw candidate evidence stays in the journal
+		incident.EvidenceIDs = append([]string(nil), incident.EvidenceIDs...)
 		result.Incidents = append(result.Incidents, incident)
 	}
 	sort.Slice(result.Targets, func(i, j int) bool { return result.Targets[i].Key.ContainerID < result.Targets[j].Key.ContainerID })
@@ -764,6 +779,7 @@ func (s *Service) Run(ctx context.Context) {
 			workers.Wait()
 			return
 		case <-ticker.C:
+			s.refreshRuleCoverage(ctx)
 			if err := s.CompactIfNeeded(); err != nil {
 				slog.Error("daemon journal compaction failed", "error", err)
 			}

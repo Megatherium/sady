@@ -152,6 +152,8 @@ attributable live task**, not only the init process, to host namespaces. A
 workload may create private namespaces. Entry into a host namespace that was
 not an approved launch configuration is high confidence evidence; a container
 intentionally configured for host networking must not trigger that rule.
+Initial user-namespace membership is explicitly excluded from this boundary
+comparison; see the host user-namespace decision below.
 Host UID 0 is meaningful only after reading credentials from the host's
 namespace and comparing them with the expected UID map. Capture read errors
 and scan gaps as unknown, not clean.
@@ -174,7 +176,7 @@ silently assigned to a nearby container.
 
 | Event or invariant from `1.md`/`2.md` | Response |
 |---|---|
-| Unapproved task in host mount, PID, user, net or cgroup namespace; host UID 0 outside expected mapping | Critical, eligible for containment with verified identity. |
+| Unapproved task in host mount, PID, IPC, UTS or cgroup namespace; host UID 0 outside expected mapping | Critical, eligible for containment with verified identity. Host network sharing is High. Initial user-namespace inode equality is explicitly excluded; see the host user-namespace decision below. |
 | Attributed access to a host-only canary | Critical, eligible for containment if the canary was proven absent from container mounts and the sensor supplies a reliable task identity. |
 | Write to v1 `release_agent`/`notify_on_release`, foreign `cgroup.procs`, `/proc/sys/kernel/core_pattern`, or other protected host kernel state | Critical when the resolved object is host owned and the write succeeds; failed attempts remain high. |
 | Cross-boundary `ptrace` or `process_vm_writev`, raw block device or `/dev/mem` access, host engine socket access | Critical on confirmed target/object match; failed attempts high. |
@@ -719,9 +721,110 @@ limits of 128 records and 1 MiB of evidence. Status reports graph health and
 per-target readiness/potentially uncontained task counts; only root receives
 the latest 128 host observation summaries. Operation evidence and migration
 records retain full raw provenance and attribution in local logs. Routine
-fork/exec/exit logs are sampled as described below. Durable remote delivery and event correlation rules are
-later tasks; unknown observations remain host alerts, never invented target
+fork/exec/exit logs are sampled as described below. Durable remote delivery is a
+later task; unknown observations remain host alerts, never invented target
 events or containment decisions.
+
+### Implemented rule evaluation
+
+`internal/daemon/evaluate` is an I/O-free reducer separate from `verify.Input`.
+The service feeds attributed observations and snapshot reports into it. Target
+status includes recent finding summaries, evidence IDs, gap/duplicate/drop
+counts and retained record count. Full evidence is logged locally; candidate
+evidence is also journaled before its incident is published. Status omits raw
+candidate evidence. Idle coverage checks run every five seconds so a quiet
+source or expired scan still produces an explicit degraded finding.
+
+Stable rule IDs include `event.operation`, `event.denial`,
+`event.denied_setns`, `event.denial_burst`, `boundary.host_namespace`,
+`boundary.host_object`, `canary.access` and `canary.unverified`.
+`coverage.identity`, `coverage.source`, `coverage.scan`, `coverage.namespace`,
+`coverage.host_namespace_reference`, `coverage.event_time`,
+`coverage.event_fields`, `coverage.evidence` and
+`coverage.capacity` describe missing evidence. Gaps are high-severity findings,
+never a clean pass or escape proof. Findings are emitted on entry into a gap,
+and again only after verified recovery and a later relapse. Repeated degraded
+observations increase the gap count without adding findings or warnings.
+`active_gaps` preserves each current reason, onset and last observation time
+independently of the sixteen-entry finding history. Healthy coverage checks
+clear the corresponding live gap.
+
+Operations preserve attempted, denied, succeeded or observed results. Four
+ordered denials from the same PID/start-time and source/run/session/loss
+generation within five seconds produce a denial-burst finding. Duplicates
+cannot contribute twice, and coverage loss clears event correlation history.
+Verified mount-drift snapshots can contribute context to a later independently
+confirmed host namespace finding. Ordinary mount, unshare, setns and denial
+records never gain automatic action authority through correlation.
+
+Event namespace candidates require current, independently measured task and
+host namespace inodes, current identity readiness and a healthy source whose
+measured capability covers namespace changes. The service rereads PID 1's
+namespace reference every five seconds; all six compared namespace IDs must
+be present, and the reference expires after fifteen seconds. A partial, failed
+or stale reference produces a gap and disarms event namespace nomination.
+Reference capture/expiry times accompany candidate evidence.
+Raw payload flags cannot supply
+that proof. Snapshot candidates require a fresh complete scan, verified target
+identity, direct measured cgroup membership and equal task/host namespace
+objects. Lineage membership alone cannot nominate. Host network sharing is a
+high finding, and namespaces explicitly allowed by policy cannot nominate.
+Successful or observed canary access can nominate only with an independently
+resolved device/inode, source/target binding and proof that the canary is absent
+from the target. The service supplies no canary object proof until the trusted
+canary registry/adapter lands; raw paths and claimed host-only flags are
+insufficient. Successful writes to independently resolved protected host
+objects produce findings but have no automatic-action rule in this slice.
+
+Receive-time retention is thirty seconds, with five-second event-time ordering;
+backward wall-clock changes cannot extend an expired receive window. Limits
+are 256 target states plus host gaps, 128 records/target, 128 KiB/record,
+1 MiB/target, 8 MiB total, 65,536 deduplication hashes and four contributors.
+Snapshot reduction processes at most 64 findings, highest severity first.
+Limit exhaustion emits a coverage gap. Native source IDs deduplicate by source
+plus native ID; otherwise distinct supervisor ingress IDs remain distinct.
+
+Incidents use the `candidate` phase and `log` action. One active candidate per
+immutable target/rule limits journal writes; the latch survives compaction and
+restart. Reset clears the latch, but replay of the same evidence cannot rearm
+it. Target deletion/retention pruning removes correlation state and latches;
+replay rebuilds latches only for retained matching target incarnations.
+Fresh verified evidence may create a new candidate. There is no action
+executor reachable from the reducer or its consumer. The existing local breach
+action remains until the verified daemon interdiction handoff.
+
+### Host user-namespace decision
+
+Initial user-namespace inode equality is deliberately excluded from the event
+namespace comparison, `CheckHostNamespaceLeak`, and snapshot nomination. The
+policy's `private_namespaces` covers PID/IPC/cgroup isolation; `non_root_user`
+requires a nonzero UID, not a private user namespace. Harden leaves an empty
+`userns_mode` to engine configuration and permits explicit `host` when
+`non_root_user` is false. Rootful workloads can therefore legally share PID 1's
+user namespace while using nonzero UIDs, dropped capabilities and private
+mount/PID namespaces. A blanket Critical rule would nominate legitimate
+workloads; interpreting an omitted engine mode as an explicit prohibition
+would also contradict existing launch policy.
+
+Rootless Podman always uses UID remapping, including its `host` mode, so that
+mode name does not establish membership in PID 1's initial user namespace.
+Host proc namespace inode comparisons can distinguish this mapping from the
+initial namespace without relying on Podman metadata. [Podman's user and
+userns documentation](https://docs.podman.io/en/latest/markdown/podman-run.1.html#userns-mode)
+describes these mappings and the defaults. Linux permits normal user-namespace
+`setns` only into a descendant; joining an ancestor initial user namespace
+from a private child is not a normal successful operation. See
+[setns(2)](https://man7.org/linux/man-pages/man2/setns.2.html).
+
+This exclusion is a detection limit: a kernel exploit or other compromise
+that changes user-namespace membership without also changing a checked
+namespace or giving the task host effective UID 0 has no dedicated boundary
+nomination. `isolation.userns` remains an engine-configuration finding,
+`boundary.credentials` checks measured host-root credentials, and UID-map
+drift remains a separate finding; none substitutes for that missing rule.
+A future rule requires explicit private-userns intent with verified launch
+semantics or a trusted private baseline, and consistent rootful/rootless
+handling. The current post-start baseline cannot prove pre-launch isolation.
 
 ### Attribution burst limits
 

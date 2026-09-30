@@ -80,6 +80,7 @@ func (s *Service) consumeObservations(ctx context.Context) {
 		call, cancel := context.WithTimeout(ctx, verify.ScanTimeout)
 		attribution := s.identities.Handle(call, obs)
 		cancel()
+		s.reduceObservation(ctx, obs, attribution)
 		logs.record(ctx, obs, attribution, time.Now())
 	}
 }

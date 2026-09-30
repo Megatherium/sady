@@ -139,9 +139,13 @@ func (r *Record) Verify(ctx context.Context, v *Verifier, s spec.Spec, st engine
 	if r.state.Init.PID == 0 && len(scan.Tasks) > 0 {
 		r.state.Init = scan.Init
 	}
+	initCgroup := ""
 	for _, task := range scan.Tasks {
 		if task.Identity.PID == scan.Init.PID && r.state.Baseline == nil && len(task.Host.Mounts) > 0 && task.Host.Reason == "" {
 			r.state.Baseline = &Baseline{CapturedAt: now, Trust: PostStartTrust, Mounts: hostproc.Targets(task.Host.Mounts), UIDMap: task.Host.UIDMap}
+		}
+		if task.Identity.PID == scan.Init.PID {
+			initCgroup = task.Host.Cgroup
 		}
 	}
 	if b := r.state.Baseline; b != nil {
@@ -176,6 +180,10 @@ func (r *Record) Verify(ctx context.Context, v *Verifier, s spec.Spec, st engine
 					}
 					fs[i].Evidence["host_pid"] = strconv.Itoa(task.Identity.PID)
 					fs[i].Evidence["start_ticks"] = strconv.FormatUint(task.Identity.StartTicks, 10)
+					fs[i].Evidence["membership"] = "lineage"
+					if hostproc.InCgroup(task.Host.Cgroup, initCgroup) {
+						fs[i].Evidence["membership"] = "cgroup"
+					}
 					fs[i].Resource = fmt.Sprintf("%d:%d/%s", task.Identity.PID, task.Identity.StartTicks, fs[i].Resource)
 				}
 				for _, f := range fs {

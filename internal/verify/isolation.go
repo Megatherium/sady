@@ -102,6 +102,9 @@ var CheckHostNamespaceLeak = CheckFunc{
 		}
 		// Host identity is defined by the init process. A workload that
 		// creates its own namespaces is normal; joining the host's is not.
+		// user is deliberately excluded: rootful defaults may share PID 1's
+		// userns, and PrivateNamespaces only requires pid/ipc/cgroup isolation.
+		// See docs/daemon.md, "Host user-namespace decision".
 		for _, ns := range []string{"mnt", "pid", "net", "uts", "cgroup", "ipc"} {
 			ours, ok := h.Namespaces[ns]
 			if !ok {

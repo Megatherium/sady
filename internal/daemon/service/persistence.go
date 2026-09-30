@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/sloth/sady/internal/daemon/config"
+	ruleeval "github.com/sloth/sady/internal/daemon/evaluate"
 	"github.com/sloth/sady/internal/daemon/store"
 	"github.com/sloth/sady/internal/engine"
 	"github.com/sloth/sady/internal/engine/podman"
@@ -59,13 +61,16 @@ type targetDelete struct {
 }
 
 type Incident struct {
-	ID        string    `json:"id"`
-	Target    TargetKey `json:"target"`
-	Action    string    `json:"action"`
-	Phase     string    `json:"phase"` // pending, verified, uncertain, reset
-	Result    string    `json:"result,omitempty"`
-	IntentAt  time.Time `json:"intent_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID          string              `json:"id"`
+	Target      TargetKey           `json:"target"`
+	Action      string              `json:"action"`
+	Phase       string              `json:"phase"` // candidate, pending, verified, uncertain, reset
+	RuleID      string              `json:"rule_id,omitempty"`
+	EvidenceIDs []string            `json:"evidence_ids,omitempty"`
+	Candidate   *ruleeval.Candidate `json:"candidate,omitempty"`
+	Result      string              `json:"result,omitempty"`
+	IntentAt    time.Time           `json:"intent_at"`
+	UpdatedAt   time.Time           `json:"updated_at"`
 }
 
 type RecoveryNotice struct {
@@ -308,9 +313,7 @@ func (s *Service) replay(records []store.Record) error {
 			if err := decodeRecord(record.Data, &value); err != nil {
 				return err
 			}
-			delete(s.targets, value.StoreID+":"+value.ContainerID)
-			delete(s.policies, value.StoreID+":"+value.ContainerID)
-			delete(s.polls, value.StoreID+":"+value.ContainerID)
+			s.deleteTargetLocked(value.StoreID + ":" + value.ContainerID)
 		case "incident":
 			var value Incident
 			if err := decodeRecord(record.Data, &value); err != nil {
@@ -319,6 +322,12 @@ func (s *Service) replay(records []store.Record) error {
 			s.incidents[value.ID] = value
 		default:
 			return fmt.Errorf("unknown journal record kind %q", record.Kind)
+		}
+	}
+	for id, incident := range s.incidents {
+		target, retained := s.targets[incident.Target.StoreID+":"+incident.Target.ContainerID]
+		if retained && sameTargetKey(target.Key, incident.Target) && incident.RuleID != "" && incident.Phase != "reset" {
+			s.candidateLatches[incident.Target.String()+"\x00"+incident.RuleID] = id
 		}
 	}
 	for _, value := range pending {
@@ -383,12 +392,27 @@ func (s *Service) pruneFinalizedLocked(now time.Time) error {
 			if err := s.persist("target_delete", targetDelete{StoreID: entry.target.Key.StoreID, ContainerID: entry.target.Key.ContainerID}); err != nil {
 				return err
 			}
-			delete(s.targets, entry.key)
-			delete(s.policies, entry.key)
-			delete(s.polls, entry.key)
+			s.deleteTargetLocked(entry.key)
 		}
 	}
 	return nil
+}
+
+// Callers durably record deletion first. Incident evidence is retained, but
+// no in-memory rule latch or correlation window outlives its target.
+func (s *Service) deleteTargetLocked(key string) {
+	if target, ok := s.targets[key]; ok {
+		prefix := target.Key.String() + "\x00"
+		for latch := range s.candidateLatches {
+			if strings.HasPrefix(latch, prefix) {
+				delete(s.candidateLatches, latch)
+			}
+		}
+		s.rules.Forget(target.Key.String())
+	}
+	delete(s.targets, key)
+	delete(s.policies, key)
+	delete(s.polls, key)
 }
 
 // RecordIncidentIntent syncs an immutable-target action intent. The action
@@ -481,6 +505,7 @@ func (s *Service) resetIncidents(targetKey string) (int, bool, error) {
 		}
 		s.incidents[id] = incident
 		count++
+		delete(s.candidateLatches, incident.Target.String()+"\x00"+incident.RuleID)
 	}
 	return count, known, nil
 }

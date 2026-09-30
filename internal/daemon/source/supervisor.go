@@ -199,17 +199,31 @@ func (s *Supervisor) Status() []Status {
 	result := []Status{}
 	now := s.opts.Clock()
 	for _, e := range s.entryList() {
-		e.mu.Lock()
-		status := e.status
-		status.Scope.Stores = slices.Clone(status.Scope.Stores)
-		status.Capabilities = slices.Clone(status.Capabilities)
-		e.mu.Unlock()
-		if status.Active && (status.LastCheck.IsZero() || now.Sub(status.LastCheck) > s.opts.StaleAfter) {
-			status.State, status.Healthy, status.Reason = "degraded", false, "source health is stale or missing"
-		}
-		result = append(result, status)
+		result = append(result, s.statusEntry(e, now))
 	}
 	return result
+}
+
+// StatusFor avoids scanning all mechanisms in the observation hot path.
+func (s *Supervisor) StatusFor(name string) Status {
+	s.mu.Lock()
+	e := s.entries[name]
+	s.mu.Unlock()
+	if e == nil {
+		return Status{Name: name, Reason: "source is not registered"}
+	}
+	return s.statusEntry(e, s.opts.Clock())
+}
+func (s *Supervisor) statusEntry(e *entry, now time.Time) Status {
+	e.mu.Lock()
+	status := e.status
+	status.Scope.Stores = slices.Clone(status.Scope.Stores)
+	status.Capabilities = slices.Clone(status.Capabilities)
+	e.mu.Unlock()
+	if status.Active && (status.LastCheck.IsZero() || now.Sub(status.LastCheck) > s.opts.StaleAfter) {
+		status.State, status.Healthy, status.Reason = "degraded", false, "source health is stale or missing"
+	}
+	return status
 }
 
 func (s *Supervisor) runSource(ctx context.Context, e *entry) {

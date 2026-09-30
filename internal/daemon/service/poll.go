@@ -215,6 +215,14 @@ func (s *Service) pollTarget(ctx context.Context, job pollJob) {
 	}
 	job.slot.status = &stats
 	s.mu.Unlock()
+	if rep.Scan == nil {
+		rep = finding.Report{Subject: target.Key.ContainerID, Time: now, Scan: &stats.Scan}
+	}
+	if stats.Reason != "" {
+		rep.Scan.Complete = false
+		rep.Scan.Reason = stats.Reason
+	}
+	s.reduceSnapshot(ctx, target, &job.policy, rep)
 	// Logging is independent of any containment action authority. No Engine
 	// action API is reachable from polling.
 	if target.Phase == "monitoring" && stats.Reason == "" {

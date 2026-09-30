@@ -55,6 +55,10 @@ It reports matched, ambiguous or unknown attribution, tracks known tasks that
 leave a target cgroup, and exposes recent host alerts to root through status.
 The graph rebuilds from fresh proc evidence after restart; UID or ancestry
 alone cannot assign an event to a target.
+The rule evaluator joins bounded snapshot/event evidence, reports coverage
+gaps, and journals observe-only incident candidates for verified host namespace
+entry. Canary rules require independent host-only object proof from a future
+adapter. Status includes recent finding summaries and candidate rule/evidence IDs.
 Event sensors and remote delivery are still pending, so requirements for those
 sources remain unmet. Continuous pre-execution coverage is always refused
 until a tested launch hook exists. Managed launches no longer use `--replace`;
@@ -107,7 +111,7 @@ delimited), which is what a remote collector should consume.
 | `isolation.namespaces` | pid/ipc/uts/cgroup not private |
 | `isolation.network` | host network namespace |
 | `isolation.userns` | host user namespace, which turns container-root into host-root |
-| `boundary.namespace_leak` | a container process sitting in a **host** namespace |
+| `boundary.namespace_leak` | a container process sitting in a **host** mount/PID/IPC/UTS/cgroup/net namespace; [user namespace comparison is excluded](docs/daemon.md#host-user-namespace-decision) |
 | `boundary.credentials` | container process running as real host uid 0 |
 | `boundary.mount_drift` | a mount that appeared after startup |
 | `runtime.liveness` | exited, crash-looping, unexpected restarts |

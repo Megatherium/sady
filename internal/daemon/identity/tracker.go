@@ -762,7 +762,27 @@ func (t *Tracker) Status() Health {
 	}
 	return h
 }
-func (t *Tracker) Ready(ref string) bool { return t.TargetStatus(ref).Ready }
+func (t *Tracker) Ready(ref string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	root, ok := t.roots[ref]
+	return ok && root.reason == "" && t.freshLocked(t.clock())
+}
+
+// NamespaceFacts returns detached independent facts, never source payload.
+// Callers check ValidUntil again when evaluating the rule.
+func (t *Tracker) NamespaceFacts(ref string, pid int, ticks uint64) (map[string]uint64, time.Time, time.Time, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n, ok := t.nodes[key{pid, ticks}]
+	root, rootOK := t.roots[ref]
+	now := t.clock()
+	valid := n.checkedAt.Add(FactFreshFor)
+	if !ok || !rootOK || root.reason != "" || t.pidNodes[pid] != (key{pid, ticks}) || !t.freshLocked(now) || !now.Before(valid) || now.Before(n.checkedAt) || n.ambiguous || n.reused || !n.retired.IsZero() || n.targets[ref] == "" {
+		return nil, time.Time{}, time.Time{}, false
+	}
+	return maps.Clone(n.ns), n.checkedAt, valid, true
+}
 func (t *Tracker) StoreReady(store string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
