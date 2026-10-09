@@ -12,7 +12,7 @@ launch:
   on_daemon_absent: warn_local
   require_continuous_events: false
 sources:
-  audit_manage: false
+  audit_manage: false # Opt-in owned denial rules; existing host audit policy stays intact.
   nft_manage: false
   prefer: [ebpf, external_sensor, audit, poll]
   falco_json: "" # Optional root-owned Falco JSON output; see docs/daemon.md.

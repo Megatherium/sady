@@ -71,7 +71,10 @@ safe test events and independent target attribution before meeting event-time
 requirements. Optional Falco JSON ingestion retains supplemental alerts with
 explicitly unknown incarnation evidence; it cannot meet those requirements.
 See [sensor setup and limits](docs/daemon.md#implemented-kernel-and-falco-adapters).
-Audit, canary and managed network adapters remain pending.
+Kernel audit multicast ingestion includes seccomp and LSM denials, with opt-in
+owned syscall rules. Its records retain unknown incarnation and cgroup evidence;
+see [audit setup and limits](docs/daemon.md#implemented-audit-ingestion).
+Canary and managed network adapters remain pending.
 Continuous pre-execution coverage is always refused
 until a tested launch hook exists. Managed launches no longer use `--replace`;
 an existing name must be resolved explicitly.

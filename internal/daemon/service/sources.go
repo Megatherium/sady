@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/sloth/sady/internal/daemon/config"
+	"github.com/sloth/sady/internal/daemon/sensor/audit"
 	"github.com/sloth/sady/internal/daemon/sensor/falco"
 	"github.com/sloth/sady/internal/daemon/sensor/kernel"
 	"github.com/sloth/sady/internal/daemon/source"
@@ -17,12 +18,11 @@ func newSources(c config.Config) *source.Supervisor {
 			panic(err) // Static internal catalog; invalid registrations are a code bug.
 		}
 	}
-	for _, adapter := range []source.Source{kernel.New(), falco.New(c.Sources.FalcoJSON)} {
+	for _, adapter := range []source.Source{kernel.New(), falco.New(c.Sources.FalcoJSON), audit.New(c.Sources.AuditManage)} {
 		if err := s.Register(adapter); err != nil {
 			panic(err)
 		}
 	}
-	register("audit", source.Capability{Objective: source.EventTime, Mode: source.Event, NeedsAttribution: true}, source.Capability{Objective: source.Denials, Mode: source.Event, NeedsAttribution: true})
 	if c.Canary.Enabled {
 		register("canary", source.Capability{Objective: source.Canary, Mode: source.Event, NeedsAttribution: true})
 	}

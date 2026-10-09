@@ -1057,6 +1057,136 @@ Each drain is capped at 1 MiB; shutdown cannot be starved by an event storm.
 Rotation needs an explicit reprobe. Parser/schema fixtures run here; a live
 Falco installation was not available for end-to-end verification.
 
+### Implemented audit ingestion
+
+The daemon subscribes to Linux `NETLINK_AUDIT` multicast read group 1. It never
+registers itself as auditd, replaces auditd's PID, enables disabled audit, resets
+lost counters, or changes backlog/rate/failure settings. Datagram sender port 0
+is required; truncation, partial headers, overrun and malformed denial records
+are visibility gaps. The receive socket requests a 1 MiB buffer (subject to the
+host limit); datagrams are capped at 64 KiB / 256 messages and records at 8,970
+bytes. Rule dumps are capped at 2 MiB / 2,048 rules.
+
+The probe requires `CAP_AUDIT_READ` for multicast, `CAP_AUDIT_CONTROL` for
+status/rule queries, and `CAP_AUDIT_WRITE` for a harmless nonce witness. The
+kernel control interface also requires initial user/PID namespaces. Start
+requires a fresh userspace message to return through the actual kernel
+multicast channel. Its kernel-supplied PID, random nonce and timestamp
+are checked; userspace audit messages stay internal and cannot become denial
+proof. A successful bind or userspace ACK alone cannot admit the feed. Missing
+capabilities, disabled audit or a policy filtering out the witness leave it
+unavailable. See the [kernel audit control implementation](https://github.com/torvalds/linux/blob/master/kernel/audit.c)
+and [audit ABI](https://github.com/torvalds/linux/blob/master/include/uapi/linux/audit.h).
+
+Status reports enabled/immutable state, auditd PID, lost/backlog counters,
+backlog limit, rate limit and failure mode. Every health check queries these
+and the ordered rule-set fingerprint. The harmless type-1100 USER witness runs
+at attachment and then once per 15 minutes on a healthy session, rather than
+on every five-second health tick: about 96 periodic records per day, plus
+attachments/reprobes. Auditd may persist those records in the operator's audit
+trail. Status includes `witness_at`, `witness_age` and `witness_max_age`;
+intervening health checks prove current control-plane/counter health, while
+multicast delivery proof can be up to 15 minutes old. A silently stalled feed
+can therefore take that long plus the next health tick and two-second witness
+deadline to detect. A successful counter query does not renew delivery proof.
+
+USER witnesses share host audit delivery and rate limits. A successful ACK
+does not prove the record survived rate limiting, backlog pressure or USER/
+exclude filters. A failed/expired witness degrades the session with its
+reported `rate_limit` and an instruction to inspect `auditctl -s` lost/backlog/
+rate-limit state and USER/exclude rules before reprobe. Sady does not relax
+operator policy, reset counters, or retry witnesses every five seconds once
+degraded. Review audit capacity and filtering with the operator; the lower
+witness cadence does not establish that the stream is lossless. See
+[auditctl rate-limit and failure semantics](https://man7.org/linux/man-pages/man8/auditctl.8.html).
+
+Lost increases or reset, backlog
+saturation, policy changes, receive overflow, timestamp delay beyond ten
+seconds, malformed evidence and downstream rejection disarm the session.
+`source.loss` notifications report detected gaps; periodic status sampling is
+the counter backstop. Reprobe is required after operator review. A new witness
+cannot erase a known gap. Multicast is best effort: these counters and overflow
+signals do not establish a complete audit stream.
+
+The parser handles permission-denied syscall returns, seccomp action codes,
+AppArmor `DENIED` records and SELinux AVC denials. Seccomp `LOG`, `ALLOW`,
+`TRACE` and `USER_NOTIF` do not by themselves establish a blocked syscall;
+SELinux permissive denials are notices rather than enforced denials. Granted
+records are ignored. Seccomp/LSM records only exist when host and workload
+policy log those decisions; unlogged decisions remain invisible.
+
+Architecture tags always select their own syscall numbers. Selected operations
+are named for x86_64, ia32, x32, arm64 and ARM compat; other architectures and
+unknown numbers retain numeric evidence. Native numbering is never guessed
+from the host or from a login UID. Kernel audit records lack start ticks,
+cgroup identity and namespace/object proof: this implementation leaves those
+fields unknown, including for short-lived or reused PIDs. The identity resolver
+and rule reducer therefore record an explicit attribution gap and never infer
+a target or escape from audit `pid`, `uid`, `auid` or raw paths. The audit
+adapter advertises no attributable event-time or denial capability and cannot
+satisfy strict launch requirements. Future correlation would need independent
+incarnation evidence; a later proc read cannot fabricate event-time evidence.
+
+With `sources.audit_manage: false`, subscription and probes perform no rule
+mutations. With explicit manage mode on a mutable supported host, four
+`always,exit` rules append selected namespace/mount/module/device/ptrace/BPF
+operations returning EPERM or EACCES, separated by native and compat audit
+architecture. Managed hosts are x86_64/ia32 and arm64/ARM; x32 syscall numbers
+exceed the ordinary audit rule bitmap, so x32 syscall rule coverage is excluded
+even though existing seccomp records can be decoded. There are no `auid`
+exemptions, PID/UID-only target filters, or fictitious cgroup audit fields. The
+manager refuses immutable/disabled audit and operator `never`/exclude rules;
+it does not remove or weaken them. It detects concurrent changes to unowned
+rules before admitting the session. See [auditctl architecture and rule semantics](https://man7.org/linux/man-pages/man8/auditctl.8.html)
+and the [kernel syscall-filter bounds](https://github.com/torvalds/linux/blob/master/kernel/auditsc.c).
+
+Each session uses a random `sady_` key followed by 20 lowercase hex characters,
+reported in attachment evidence. That generated-key format combined with the
+exact sady syscall-rule template is reserved for sady management. Exact
+candidate rules are tracked before sending, including uncertain/lost ACKs.
+Cleanup deletes only exact listed candidates owned by this session. Rollback
+failure is visible, retains the candidates for retry and prevents a second
+session from starting.
+
+After the daemon's state-directory flock is acquired, explicit manage-mode
+startup also acquires a nonblocking host-wide flock on `/run/sady-audit.lock`.
+This regular, single-link, root-owned mode-0600 file lives in a trusted `/run`
+directory and is never unlinked by the daemon. The host-wide lock prevents
+different state directories from sweeping each other's live rules. It is held
+through the entire managed session and any failed rollback, and process exit
+releases it. All sady managers must share the host `/run` mount and this lock;
+flock is advisory and does not coordinate operator auditctl writes. See
+[flock lifetime and advisory semantics](https://man7.org/linux/man-pages/man2/flock.2.html).
+
+Before installing a new session's rules or admitting the feed, startup removes
+crash-stranded rules only when both their generated session key and their
+complete rule bytes match sady's supported templates. It verifies that the
+remaining operator rule fingerprint is unchanged. A failed sweep refuses
+attachment and can be retried; immutable/disabled audit and operator `never`
+rules remain refusal conditions. Observe mode neither locks nor sweeps.
+Operator keys such as `sady_operator`, arbitrary `sady_*` keys, and rules with
+modified templates are preserved. Such rules still need operator inspection;
+never use a global delete or treat the prefix alone as ownership. Owned path
+watches and audit-to-native incarnation correlation are not implemented.
+
+Every native control request has its own socket and a two-second deadline;
+the reader polls in 50 ms cancellation intervals. The lifecycle gate honors
+caller deadlines, and cleanup joins the reader before closing its fd.
+Parser, rule-ownership, partial-install/rollback, unknown-attribution, policy
+change, loss and deadline fixtures pass here. Live audit admission remains
+unverified in this unprivileged session and is tracked with the other live
+adapter checks. A disposable host can run the non-managing smoke test:
+
+```sh
+go test -c -o /tmp/sady-audit.test ./internal/daemon/sensor/audit
+sudo env SADY_TEST_AUDIT=1 /tmp/sady-audit.test \
+  -test.run TestNativeAuditMulticastWitness -test.v
+```
+
+This sends harmless userspace witnesses but does not install rules. Live
+managed-rule and real denial/loss validation also needs a disposable host;
+the smoke test alone does not count as that validation.
+
 ### Durability, coverage and decisions
 
 The registry and collector outbox use framed, checksummed journals, replaying
