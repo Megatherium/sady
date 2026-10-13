@@ -8,6 +8,7 @@ import (
 
 	ruleeval "github.com/sloth/sady/internal/daemon/evaluate"
 	"github.com/sloth/sady/internal/daemon/identity"
+	"github.com/sloth/sady/internal/daemon/sensor/canary"
 	"github.com/sloth/sady/internal/daemon/source"
 	"github.com/sloth/sady/internal/hostproc"
 	"github.com/sloth/sady/internal/verify"
@@ -80,6 +81,20 @@ func (s *Service) consumeObservations(ctx context.Context) {
 			return
 		}
 		call, cancel := context.WithTimeout(ctx, verify.ScanTimeout)
+		if s.canaries != nil && obs.ObjectDevice != 0 && obs.ObjectInode != 0 {
+			lookup, done := context.WithTimeout(call, canary.LookupTimeout)
+			known := s.canaries.Known(lookup, canary.Object{Device: obs.ObjectDevice, Inode: obs.ObjectInode})
+			done()
+			if known {
+				if canary.SelfObservation(obs) {
+					cancel()
+					continue
+				}
+				if obs.Kind == "operation" && obs.Payload["operation"] == "open" {
+					obs.Kind = "canary.access"
+				}
+			}
+		}
 		attribution := s.identities.Handle(call, obs)
 		cancel()
 		s.reduceObservation(ctx, obs, attribution)

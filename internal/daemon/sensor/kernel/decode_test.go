@@ -11,6 +11,21 @@ import (
 func sampleRecord() Record {
 	return Record{Version: 1, Kind: 1, Boot: 100000000000, Start: 12345000000, ParentStart: 10000000000, Cgroup: 1234, Namespaces: [7]uint64{1000, 1001, 1002, 1003, 1004, 1005, 1006}, PID: 100, Parent: 90}
 }
+
+func TestCompletedObjectOpenSeparatesAttemptAndSuccess(t *testing.T) {
+	r := sampleRecord()
+	r.Kind = 6
+	r.Device = 8 << 20
+	r.Inode = 99
+	_, o, err := Decode(bytesOf(t, r), ClockSample{BootNS: r.Boot, Wall: time.Now()})
+	if err != nil || o.Result != "succeeded" || o.Kind != "operation" || o.Payload["hook"] != "vfs_open" || o.PIDStartTicks == 0 || o.ObjectInode != 99 {
+		t.Fatalf("completed inode evidence: %+v %v", o, err)
+	}
+	r.Return = -1
+	if _, _, err := Decode(bytesOf(t, r), ClockSample{BootNS: r.Boot, Wall: time.Now()}); err == nil {
+		t.Fatal("failed open accepted as successful object access")
+	}
+}
 func bytesOf(t *testing.T, r Record) []byte {
 	t.Helper()
 	b, err := binary.Append(nil, binary.LittleEndian, r)

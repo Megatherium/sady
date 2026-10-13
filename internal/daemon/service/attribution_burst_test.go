@@ -67,7 +67,12 @@ func attributionForkBurst(t *testing.T, native bool) {
 	var producer source.Source = adapter
 	send := adapter.send
 	if native {
-		backend := &burstKernelBackend{frames: make(chan []byte, 128), closed: make(chan struct{}), clock: kernel.ClockSample{BootNS: 1_000_000_000_000_000, Wall: time.Now()}}
+		// Match the production 4 MiB BPF ring, including its 8-byte record
+		// header. A 128-frame channel artificially models only ~18 KiB and
+		// can overflow on a brief decoder scheduling pause. The supervisor's
+		// 128+128 queues and all zero-loss/rate/deadline assertions stay intact.
+		const replayRingRecords = (4 << 20) / (kernel.RecordBytes + 8)
+		backend := &burstKernelBackend{frames: make(chan []byte, replayRingRecords), closed: make(chan struct{}), clock: kernel.ClockSample{BootNS: 1_000_000_000_000_000, Wall: time.Now()}}
 		producer = kernel.NewWithBackend(backend)
 		send = func(obs source.Observation) bool {
 			r := kernel.Record{Version: 1, Kind: 1, Boot: backend.clock.BootNS + uint64(time.Since(backend.clock.Wall)), Start: obs.PIDStartTicks * 10_000_000, ParentStart: obs.ParentStartTicks * 10_000_000, Cgroup: obs.CgroupID, PID: uint32(obs.PID), Parent: uint32(obs.ParentPID), Namespaces: [7]uint64{1000, 1001, 1002, 1003, 1004, 1005, 1006}}

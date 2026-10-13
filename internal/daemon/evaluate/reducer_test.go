@@ -122,7 +122,7 @@ func TestNamespaceProofAndCoverageGates(t *testing.T) {
 	}
 }
 func TestCanaryAndResolvedHostObjects(t *testing.T) {
-	for _, change := range []string{"confirmed", "denied", "attempted", "missing", "wrong_inode", "wrong_target", "wrong_source", "visible", "stale"} {
+	for _, change := range []string{"confirmed", "denied", "attempted", "missing", "wrong_inode", "wrong_target", "wrong_source", "visible", "stale", "no_event_time", "no_timestamp", "proof_after_event"} {
 		t.Run(change, func(t *testing.T) {
 			r, now, in := fixture()
 			in.Observation.Kind, in.Observation.Result, in.Observation.ObjectDevice, in.Observation.ObjectInode = "canary.access", "succeeded", 10, 20
@@ -142,6 +142,12 @@ func TestCanaryAndResolvedHostObjects(t *testing.T) {
 				in.Object.AbsentFromTarget = false
 			case "stale":
 				in.Object.ValidUntil = *now
+			case "no_event_time":
+				in.Source.Capabilities = []source.Capability{{Objective: source.Canary, Mode: source.Event, NeedsAttribution: true}}
+			case "no_timestamp":
+				in.Observation.SourceTime = time.Time{}
+			case "proof_after_event":
+				in.Observation.SourceTime = now.Add(-time.Millisecond)
 			}
 			rule, count := "canary.unverified", 0
 			if change == "confirmed" {

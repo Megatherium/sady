@@ -145,6 +145,11 @@ func (nativeBackend) Open(ctx context.Context) (Transport, error) {
 		return fail(fmt.Errorf("attach resolved-object hook: %w", err))
 	}
 	t.links = append(t.links, l)
+	l, err = link.AttachTracing(link.TracingOptions{Program: t.objects.OnOpenDone})
+	if err != nil {
+		return fail(fmt.Errorf("attach completed-open hook: %w", err))
+	}
+	t.links = append(t.links, l)
 	t.reader, err = ringbuf.NewReader(t.objects.Events)
 	if err != nil {
 		return fail(err)
@@ -285,7 +290,7 @@ func (t *nativeTransport) Verify(ctx context.Context, snapshot func() []Record) 
 	if err != nil {
 		return "", err
 	}
-	var fork, execution, syscall, object, exit bool
+	var fork, execution, syscall, object, completedObject, exit bool
 	timer := time.NewTicker(time.Millisecond)
 	defer timer.Stop()
 	closed := false
@@ -297,6 +302,7 @@ func (t *nativeTransport) Verify(ctx context.Context, snapshot func() []Record) 
 			if int(r.PID) == self.PID && r.Start/10000000 == self.StartTicks && r.Cgroup == selfCG && sameNamespaces(r, selfNS) {
 				syscall = syscall || r.Kind == 4 && r.Syscall == 39 && r.Return == int64(os.Getpid())
 				object = object || r.Kind == 5 && r.Inode == stat.Ino && r.Device == uint64(key.Device)
+				completedObject = completedObject || r.Kind == 6 && r.Inode == stat.Ino && r.Device == uint64(key.Device)
 			}
 			if int(r.PID) == child.PID && r.Start/10000000 == child.StartTicks {
 				exit = exit || r.Kind == 3
@@ -306,17 +312,17 @@ func (t *nativeTransport) Verify(ctx context.Context, snapshot func() []Record) 
 				}
 			}
 		}
-		if fork && execution && syscall && object && !closed {
+		if fork && execution && syscall && object && completedObject && !closed {
 			stdin.Close()
 			_ = cmd.Wait()
 			closed = true
 		}
-		if fork && execution && syscall && object && exit {
-			return "safe fork/exec/exit, syscall return and resolved inode independently verified against host proc", nil
+		if fork && execution && syscall && object && completedObject && exit {
+			return "safe fork/exec/exit, syscall return and resolved inode attempt/completed-open independently verified against host proc", nil
 		}
 		select {
 		case <-ctx.Done():
-			return "", fmt.Errorf("safe kernel witness incomplete (fork=%t exec=%t exit=%t syscall=%t object=%t): %w", fork, execution, exit, syscall, object, ctx.Err())
+			return "", fmt.Errorf("safe kernel witness incomplete (fork=%t exec=%t exit=%t syscall=%t object=%t completed_object=%t): %w", fork, execution, exit, syscall, object, completedObject, ctx.Err())
 		case <-timer.C:
 		}
 	}
@@ -360,7 +366,7 @@ func (t *nativeTransport) KeepWitness(r Record) bool {
 	if identity.child {
 		return r.Kind >= 1 && r.Kind <= 3
 	}
-	return r.Kind == 4 && r.Syscall == 39 || r.Kind == 5 && r.Inode == t.witnessObject.Inode && r.Device == uint64(t.witnessObject.Device)
+	return r.Kind == 4 && r.Syscall == 39 || (r.Kind == 5 || r.Kind == 6) && r.Inode == t.witnessObject.Inode && r.Device == uint64(t.witnessObject.Device)
 }
 
 func (t *nativeTransport) SetObjects(ctx context.Context, objects []Object) error {

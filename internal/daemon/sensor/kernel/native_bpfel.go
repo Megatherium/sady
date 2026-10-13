@@ -59,6 +59,7 @@ const (
 	nativeProgOnExit        = "on_exit"
 	nativeProgOnFork        = "on_fork"
 	nativeProgOnOpen        = "on_open"
+	nativeProgOnOpenDone    = "on_open_done"
 	nativeProgOnReturn      = "on_return"
 	nativeVarProbePid       = "probe_pid"
 	nativeVarProbeSyscall   = "probe_syscall"
@@ -106,12 +107,13 @@ type nativeSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type nativeProgramSpecs struct {
-	OnEnter  *ebpf.ProgramSpec `ebpf:"on_enter"`
-	OnExec   *ebpf.ProgramSpec `ebpf:"on_exec"`
-	OnExit   *ebpf.ProgramSpec `ebpf:"on_exit"`
-	OnFork   *ebpf.ProgramSpec `ebpf:"on_fork"`
-	OnOpen   *ebpf.ProgramSpec `ebpf:"on_open"`
-	OnReturn *ebpf.ProgramSpec `ebpf:"on_return"`
+	OnEnter    *ebpf.ProgramSpec `ebpf:"on_enter"`
+	OnExec     *ebpf.ProgramSpec `ebpf:"on_exec"`
+	OnExit     *ebpf.ProgramSpec `ebpf:"on_exit"`
+	OnFork     *ebpf.ProgramSpec `ebpf:"on_fork"`
+	OnOpen     *ebpf.ProgramSpec `ebpf:"on_open"`
+	OnOpenDone *ebpf.ProgramSpec `ebpf:"on_open_done"`
+	OnReturn   *ebpf.ProgramSpec `ebpf:"on_return"`
 }
 
 // nativeMapSpecs contains maps before they are loaded into the kernel.
@@ -188,12 +190,13 @@ type nativeVariables struct {
 //
 // It can be passed to loadNativeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type nativePrograms struct {
-	OnEnter  *ebpf.Program `ebpf:"on_enter"`
-	OnExec   *ebpf.Program `ebpf:"on_exec"`
-	OnExit   *ebpf.Program `ebpf:"on_exit"`
-	OnFork   *ebpf.Program `ebpf:"on_fork"`
-	OnOpen   *ebpf.Program `ebpf:"on_open"`
-	OnReturn *ebpf.Program `ebpf:"on_return"`
+	OnEnter    *ebpf.Program `ebpf:"on_enter"`
+	OnExec     *ebpf.Program `ebpf:"on_exec"`
+	OnExit     *ebpf.Program `ebpf:"on_exit"`
+	OnFork     *ebpf.Program `ebpf:"on_fork"`
+	OnOpen     *ebpf.Program `ebpf:"on_open"`
+	OnOpenDone *ebpf.Program `ebpf:"on_open_done"`
+	OnReturn   *ebpf.Program `ebpf:"on_return"`
 }
 
 func (p *nativePrograms) Close() error {
@@ -203,6 +206,7 @@ func (p *nativePrograms) Close() error {
 		p.OnExit,
 		p.OnFork,
 		p.OnOpen,
+		p.OnOpenDone,
 		p.OnReturn,
 	)
 }

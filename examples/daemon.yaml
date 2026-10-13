@@ -19,6 +19,12 @@ sources:
 canary:
   enabled: true
   paths: [/root, /etc, /var/lib]
+  mode: notify # Permission mode requires CAP_SYS_ADMIN and live-host validation.
+  permission_action: allow # In permission mode, deny also blocks host administrators.
+  failure_policy: allow # Userspace deadline fallback; group/process death always releases requests.
+  response_deadline: 50ms
+  rotate_every: 24h
+  retain_for: 1h
 collector:
   url: "" # Set an HTTPS receipt endpoint to enable delivery.
   token_file: "" # Private daemon-owned file; at least 32 non-whitespace characters.

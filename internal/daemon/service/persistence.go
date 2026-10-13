@@ -426,6 +426,9 @@ func (s *Service) deleteTargetLocked(key string) {
 			}
 		}
 		s.rules.Forget(target.Key.String())
+		if s.canaries != nil {
+			s.canaries.Forget(target.Key.String())
+		}
 	}
 	delete(s.targets, key)
 	delete(s.policies, key)

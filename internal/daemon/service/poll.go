@@ -215,6 +215,13 @@ func (s *Service) pollTarget(ctx context.Context, job pollJob) {
 	}
 	job.slot.status = &stats
 	s.mu.Unlock()
+	if s.canaries != nil {
+		if target.Phase == "monitoring" && stats.Scan.IdentityVerified && stats.Scan.Complete {
+			s.canaries.RefreshView(callCtx, target.Key.String(), state.Init)
+		} else {
+			s.canaries.Forget(target.Key.String())
+		}
+	}
 	if rep.Scan == nil {
 		rep = finding.Report{Subject: target.Key.ContainerID, Time: now, Scan: &stats.Scan}
 	}

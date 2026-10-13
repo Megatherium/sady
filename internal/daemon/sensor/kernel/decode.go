@@ -50,7 +50,7 @@ func Decode(data []byte, clock ClockSample) (Record, source.Observation, error) 
 	if _, err := binary.Decode(data, binary.LittleEndian, &r); err != nil {
 		return r, o, err
 	}
-	if r.Version != 1 || r.Kind < 1 || r.Kind > 5 || r.PID == 0 || r.PID > math.MaxInt32 || r.Start/10000000 == 0 || r.Boot == 0 || r.Start > r.Boot || clock.BootNS == 0 || clock.Wall.IsZero() {
+	if r.Version != 1 || r.Kind < 1 || r.Kind > 6 || r.PID == 0 || r.PID > math.MaxInt32 || r.Start/10000000 == 0 || r.Boot == 0 || r.Start > r.Boot || clock.BootNS == 0 || clock.Wall.IsZero() {
 		return r, o, errors.New("kernel record lacks versioned incarnation or clock evidence")
 	}
 	if r.Boot > math.MaxInt64 || clock.BootNS > math.MaxInt64 {
@@ -97,7 +97,7 @@ func Decode(data []byte, clock ClockSample) (Record, source.Observation, error) 
 			o.Kind = "denial"
 			o.Result = "denied"
 		}
-	case 5:
+	case 5, 6:
 		if r.Inode == 0 || r.Device == 0 || r.Device > math.MaxUint32 {
 			return r, o, errors.New("object hook lacks resolved device/inode")
 		}
@@ -107,6 +107,13 @@ func Decode(data []byte, clock ClockSample) (Record, source.Observation, error) 
 		// Kernel dev_t uses 12 major + 20 minor bits. stat(2) uses new_encode_dev.
 		o.ObjectDevice = unix.Mkdev(uint32(r.Device)>>20, uint32(r.Device)&0xfffff)
 		o.Payload = map[string]string{"operation": "open", "hook": "security_file_open", "result_scope": "hook_entry"}
+		if r.Kind == 6 {
+			if r.Return != 0 {
+				return r, o, errors.New("completed-open record has inconsistent return")
+			}
+			o.Result = "succeeded"
+			o.Payload["hook"], o.Payload["result_scope"] = "vfs_open", "completed_open"
+		}
 	}
 	return r, o, nil
 }

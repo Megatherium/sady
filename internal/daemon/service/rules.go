@@ -11,6 +11,7 @@ import (
 
 	ruleeval "github.com/sloth/sady/internal/daemon/evaluate"
 	"github.com/sloth/sady/internal/daemon/identity"
+	"github.com/sloth/sady/internal/daemon/sensor/canary"
 	"github.com/sloth/sady/internal/daemon/source"
 	"github.com/sloth/sady/internal/finding"
 	"github.com/sloth/sady/internal/hostproc"
@@ -62,8 +63,14 @@ func (s *Service) reduceObservation(ctx context.Context, obs source.Observation,
 			}
 		}
 	}
-	// Object proof is deliberately absent until a trusted host-only canary /
-	// protected-object registry exists. Raw paths and payload flags cannot fill it.
+	if s.canaries != nil && input.Target.Ref != "" && obs.Kind == "canary.access" && obs.ObjectDevice != 0 && obs.ObjectInode != 0 {
+		lookup, cancel := context.WithTimeout(ctx, canary.LookupTimeout)
+		p := s.canaries.Proof(lookup, input.Target.Ref, canary.Object{Device: obs.ObjectDevice, Inode: obs.ObjectInode}, obs.SourceTime)
+		cancel()
+		if p != nil {
+			input.Object = &ruleeval.ObjectProof{Device: p.Device, Inode: p.Inode, TargetRef: input.Target.Ref, Source: obs.Source, Kind: "canary", AbsentFromTarget: true, At: p.At, ValidUntil: p.ValidUntil}
+		}
+	}
 	s.publishEvaluation(ctx, s.rules.Event(input))
 }
 func (s *Service) reduceSnapshot(ctx context.Context, target BoundTarget, policy *spec.Spec, rep finding.Report) {

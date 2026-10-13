@@ -29,7 +29,8 @@ type Target struct {
 }
 
 // TaskProof and ObjectProof come from independent host/registry measurements,
-// never Observation.Payload. Canary creation/absence proof is a later adapter.
+// never Observation.Payload. Canary proof comes from the host registry's
+// measured mount-view lease, which must precede the kernel event timestamp.
 type TaskProof struct {
 	PID            int
 	StartTicks     uint64

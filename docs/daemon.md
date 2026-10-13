@@ -375,10 +375,13 @@ trigger at most one full store scan per five seconds; the five-second periodic
 scan processes queued hints and catches missed events. Binding failures remain
 visible in status. The source supervisor now reports source attach evidence,
 health, scope and losses, plus coverage per registered target and objective.
-Snapshot polling and authenticated durable collector delivery are implemented.
-Event adapters are not, so event-time and canary requirements still refuse
-launch. Continuous pre-execution coverage remains unavailable. Configuring a
-preferred source or canary does not advertise active coverage. Remote delivery
+Snapshot polling, native events, supplemental audit/Falco, host canaries and
+authenticated durable collector delivery are implemented. Event-time coverage
+requires actual healthy attachment and independent attribution. Canary absence
+is measured per bound target after an anchored snapshot; a strict canary
+requirement before creation/bind still refuses launch. Continuous pre-execution
+coverage remains unavailable. Configuring a preferred source or canary does not
+advertise active coverage. Remote delivery
 requires an acknowledged fresh heartbeat and a healthy local spool; setting a
 collector URL alone cannot satisfy it.
 
@@ -801,9 +804,11 @@ objects. Lineage membership alone cannot nominate. Host network sharing is a
 high finding, and namespaces explicitly allowed by policy cannot nominate.
 Successful or observed canary access can nominate only with an independently
 resolved device/inode, source/target binding and proof that the canary is absent
-from the target. The service supplies no canary object proof until the trusted
-canary registry/adapter lands; raw paths and claimed host-only flags are
-insufficient. Successful writes to independently resolved protected host
+from the target. The registry supplies a five-second mount-view proof lease,
+measured before the kernel event. Critical nomination additionally requires
+the emitting source's event-time capability and a kernel timestamp within that
+lease. Fanotify dequeue timestamps and inotify records do not satisfy it.
+Raw paths and claimed host-only flags are insufficient. Successful writes to independently resolved protected host
 objects produce findings but have no automatic-action rule in this slice.
 
 Receive-time retention is thirty seconds, with five-second event-time ordering;
@@ -920,7 +925,7 @@ verified interdiction handoff lands.
 The embedded CO-RE object supports Linux x86_64 with host cgroup v2, readable
 BTF and usable BPF tracing privileges. Probe checks inputs; loading and every
 attachment must actually succeed. Fork/exec/exit tracepoints, syscall entry and
-return, and the `security_file_open` tracing hook form one attachment session.
+return, `security_file_open` entry and `vfs_open` return form one attachment session.
 Start and health checks exercise a safe held child, a `getpid` return, and
 opening a private watched inode. PID/start ticks, parent incarnation, cgroup
 object ID and namespace IDs are compared with independent host proc facts
@@ -959,10 +964,15 @@ Short-lived tasks that cannot be independently corroborated remain unknown.
 
 A trusted object registry can atomically replace up to 1,024 device/inode
 watches through `SetObjects`; reprobe retains the watch set. A separate single
-inode map holds the temporary health witness. Hook entry proves an attempted
-open on that resolved inode, not successful access or host-only canary presence.
-There are no raw-path object proofs and no canary capability until its registry
-and success evidence are implemented.
+inode map holds the temporary health witness. Security-hook entry reports an
+attempt; a zero return from `vfs_open` reports a completed VFS open on the
+resolved object with event-time task/cgroup/namespace facts. The independent
+canary registry classifies its own objects and supplies host-only proof.
+This does not assert a successful read, write, or delivery of an fd to userspace.
+Atomic-open/filesystem paths bypassing `vfs_open`, inherited or passed fds, and
+arbitrary I/O remain excluded from native completed-open coverage. Each native
+attachment, including both object hooks, must pass its own private-file witness.
+See [the kernel VFS open implementation](https://github.com/torvalds/linux/blob/master/fs/open.c).
 
 The ring holds 4 MiB, pending selected syscalls are bounded to 32,768 threads,
 and the liveness window retains 128 fixed witness records selected through a
@@ -970,7 +980,7 @@ bounded two-incarnation probe set; unrelated host traffic cannot evict the witne
 The probe thread and held child are independently measured by PID/start time
 and cgroup. Classification waits across child creation and measurement, so
 early fork/exec records cannot escape before the child's identity is known.
-Only that child's lifecycle, the probe's `getpid`, and its private inode attempt
+Only that child's lifecycle, the probe's `getpid`, and its private inode attempt/completion
 stay internal; they produce no identity findings or collector events. Other
 children and tasks in the same cgroup remain observable. PID reuse and other
 watched objects do not match these private identities.
@@ -982,7 +992,7 @@ immediate `source.loss` notification on a detected change. A fresh witness does
 not erase a gap; operator reprobe is required.
 
 Builds require Go 1.25 and use Cilium eBPF v0.22, including support for the newer
-BTF header layout. Regeneration uses clang 23.1.2 with the BPF target:
+BTF header layout. Regeneration uses clang 23.1.3 with the BPF target:
 `go generate ./internal/daemon/sensor/kernel`. The compiled ELF is checked in;
 deployment does not require clang. See the [upstream BTF change](https://github.com/cilium/ebpf/pull/2042).
 `TestNativeELFMatchesSource` regenerates into a temporary directory and compares
@@ -1186,6 +1196,111 @@ sudo env SADY_TEST_AUDIT=1 /tmp/sady-audit.test \
 This sends harmless userspace witnesses but does not install rules. Live
 managed-rule and real denial/loss validation also needs a disposable host;
 the smoke test alone does not count as that validation.
+
+### Implemented host canaries
+
+`canary.enabled` creates one empty, root-owned mode-0600 random file per
+configured host directory, inside a dedicated root-owned mode-0700
+`sady-canaries` directory. At most 16 directories are supported. Creation uses
+`openat2` with no symlink/magic-link traversal, exclusive creation and held
+directory/file descriptors; directory ownership, modes, file size, single-link
+count and device/inode identity are checked. Supported local filesystems are
+ext4, XFS, btrfs, tmpfs and overlay. Files contain no credentials. The daemon
+requires host PID/mount namespaces and root ownership. See
+[openat2 resolution guarantees](https://man7.org/linux/man-pages/man2/openat2.2.html).
+
+Each private directory is flocked for the session. Startup removes only
+canonical random `sady-canary-` plus 32 lowercase hex files with the expected
+empty/root-owned/mode-0600/single-link shape, left after abrupt exit. Other
+files remain untouched. Directory sweeps are capped at 256 entries; an
+overfull/unsafe directory refuses admission. Ordinary cleanup unlinks only
+matching owned inodes, preserving replacements. The private directory itself
+is retained to preserve its lock inode. Administrators must reserve it for
+sady and share the same host directories between instances.
+
+Default `mode: notify` tries fanotify with event object fds and kernel PIDFDs,
+then falls back to inotify. Start and healthy checks open a private watched
+object and require actual delivery; successful initialization alone does not
+admit the source. PIDFD liveness/PID and proc start ticks are checked before
+fanotify process attribution. Exited/reused or missing identities stay unknown.
+Fanotify provides no kernel event timestamp here, so it cannot nominate an
+automatic action. Inotify provides no initiating PID and advertises no
+attribution capability. Native object watches provide a separate fallback
+with event-time attempted/completed-open evidence. Audit records still lack
+incarnation proof; audit-only evidence cannot supply a canary candidate.
+Witness traffic is suppressed using measured daemon incarnations and owned
+objects; other host administrators remain host observations without an
+invented target. See [fanotify event and permission semantics](https://man7.org/linux/man-pages/man7/fanotify.7.html).
+
+`mode: permission` is explicit opt-in and requires usable `CAP_SYS_ADMIN`,
+fanotify permission groups and PIDFD reporting. It never silently falls back
+to notification mode. `permission_action: allow|deny` controls access to these
+private files for all callers, including administrators; the daemon's own
+witness is allowed. Permission records describe attempted/denied opens,
+never completed success. Default `response_deadline: 50ms` accepts 1..100ms.
+All permission replies in a dequeued batch precede object stat/proc reads,
+attribution and reporting, and share the original dequeue deadline. Expiry or
+write failure applies `failure_policy: allow|deny`, records a sticky gap and
+closes an unusable group. The deadline measures userspace handling after
+dequeue; kernel queueing and scheduler delay are not a hard real-time bound.
+Closing the group or losing the process releases outstanding requests with
+allow semantics in the kernel. Thus `failure_policy: deny` is a live userspace
+fallback, not surviving fail-closed enforcement. Another privileged permission
+listener can also delay opens. Denial must be live-tested before relying on it.
+
+`rotate_every` defaults to 24h; `retain_for` defaults to 1h and must be shorter
+than rotation. Watch sets retain the previous generation until expiry, with
+at most two generations/32 objects. Updates install the new fanotify/inotify
+and native inode watch sets before retiring old objects. Failed updates retain
+ownership for cleanup and disarm proof. Rename, deletion, replacement, hard
+links, changed permissions/contents, watcher overflow/exit, missed witnesses
+and downstream rejection produce explicit sticky loss; reprobe creates a new
+session. Old events cannot recover proof after the object retires.
+
+An independently anchored target snapshot refreshes `target.canary` status.
+Absence checks compare device IDs and filesystem mount roots, including bind
+aliases at different paths and single-file mounts. A target sharing host
+procfs is rejected because proc root/fd aliases could expose host files.
+The init incarnation, mount namespace and bounded mountinfo table are checked
+before and after the measurement. A file at a different pathname or a raw
+ENOENT alone never supplies proof. Proof is a sampled five-second lease over
+the verified init mount view, refreshed by complete snapshot scans; it is not
+a universal scan of all future namespace changes. Transient mounts, proxy
+filesystems/helpers and fd passing remain limitations. Stale/incomplete or
+visible views explicitly withhold per-target canary coverage. New objects
+after rotation require new view measurements. Proof must precede the native
+event and match its source/target. Consumer `Known`/`Proof` calls use bounded
+five-millisecond contexts, an immutable object/retention index and immediate
+loss invalidation. They do no filesystem re-stat and do not wait for lifecycle
+or measurement work. Proof is withheld briefly if cache publication contends;
+it never waits for the publication mutex. Full object/directory integrity
+checks remain on health and mount-view refresh paths, with the existing
+five-second lease limiting stale proof.
+
+The latest measurement outcome remains visible in status. A transient
+mountinfo read, incarnation or mount-stability failure does not renew proof,
+but preserves previously sound, unexpired leases for events inside their
+original windows. Repeated failed attempts do not consume the bounded proof
+history. Detected registry mutation/unavailability or watcher loss immediately
+disarms lookup and clears leases; rotation and shutdown clear them too.
+A stable measurement showing the canary visible through target mounts or host
+procfs contradicts absence and clears that target's prior leases.
+The daemon still records incident candidates with action `log`; verified
+interdiction remains a separate delivery slice.
+
+Creation, alias exclusion, identity changes, rotation/retention, watcher loss,
+response ordering/deadline fallback and action-proof gates have regression
+tests. Privileged mount-view and real fanotify denial/native completed-open
+validation remain tracked in the live-host bean. On a disposable host:
+
+```sh
+go test -c -o /tmp/sady-canary.test ./internal/daemon/sensor/canary
+sudo env SADY_TEST_CANARY=1 /tmp/sady-canary.test \
+  -test.run '^TestNativeCanaryPermissionOnLiveHost$' -test.v
+```
+
+This creates private temporary files, allows its own witness, denies a child
+open and cleans up. It does not validate all mount modes or native BPF coverage.
 
 ### Durability, coverage and decisions
 

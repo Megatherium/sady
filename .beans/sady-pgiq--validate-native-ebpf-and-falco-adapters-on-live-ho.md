@@ -1,11 +1,11 @@
 ---
 # sady-pgiq
-title: Validate native eBPF, audit and Falco adapters on live hosts
+title: Validate native eBPF, audit, canary and Falco adapters on live hosts
 status: todo
 type: task
 priority: low
 created_at: 2026-09-30T12:47:20Z
-updated_at: 2026-10-09T14:47:14Z
+updated_at: 2026-10-13T19:04:56Z
 parent: sady-hhq1
 blocked_by:
     - sady-32z0
@@ -18,7 +18,7 @@ Follow up on the privileged and live-feed checks unavailable during sady-32z0 an
 Use a disposable supported Linux x86_64 host with cgroup v2, readable BTF and usable CAP_BPF/CAP_PERFMON (or CAP_SYS_ADMIN), plus a running supported Falco 0.42–0.45 kernel engine. Record host/kernel/Falco versions, privileges, commands and results.
 
 ## Acceptance
-- [ ] Run TestNativePrivilegedAttachmentAndSyscallBurst with SADY_TEST_BPF=1; prove all six native attachments pass their independent safe witnesses and 10,000 harmless syscall returns are received without loss.
+- [ ] Run TestNativePrivilegedAttachmentAndSyscallBurst with SADY_TEST_BPF=1; prove all seven native attachments pass their independent safe witnesses and 10,000 harmless syscall returns are received without loss.
 - [ ] Confirm actual ia32/int80 traffic produces the distinct compat diagnostic, disarms coverage, and cannot be recovered by reprobe while that traffic continues.
 - [ ] Exercise repeated healthy probes with attribution and collector delivery enabled: witness fork/exec/exit and private-inode traffic produce no identity findings or remote witness evidence, while genuine target events remain visible.
 - [ ] Configure live Falco JSON output with the provided witness rule and metrics.interval: 1s; verify fresh metrics and private-file witness admit the supplemental feed without granting target-action/event-time attribution capabilities.
@@ -36,3 +36,10 @@ Use a disposable supported Linux x86_64 host with cgroup v2, readable BTF and us
 
 - [ ] Confirm steady-state USER witnesses occur once per 15 minutes (plus attachment/reprobe), auditd persistence matches that cadence, and expiry on rate-limited/filtered hosts produces the documented sticky gap and diagnostics.
 - [ ] Kill a managing daemon after full and partial rule installation, restart under the state and shared host audit locks, and verify only canonical generated-session rules are swept. Confirm a second manager with a different state directory cannot remove live rules, operator lookalikes survive, and failed rollback retains exclusivity until retry/process exit.
+
+## Canary validation added by sady-icjo
+
+- [ ] On a disposable root/CAP_SYS_ADMIN host, run SADY_TEST_CANARY=1 TestNativeCanaryPermissionOnLiveHost. Record actual allow/deny and fallback/dequeue latency under a permission burst; confirm group/process exit releases queued requests and status never claims surviving fail-closed enforcement.
+- [ ] Exercise rootless and rootful target mount views, differently named bind mounts, single-file aliases, host procfs exposure, target restarts/namespace changes, hardlinks, directory replacement, rename/deletion and bounded old-generation/crash cleanup. Verify ambiguous or stale views cannot supply object proof.
+- [ ] Exercise native security_file_open attempts and successful vfs_open returns on each supported canary filesystem. Confirm the seventh attachment passes its own fresh witness, unsuccessful/inherited/passed-fd or unsupported filesystem paths cannot invent success, and only a healthy source with a prior matching absence lease can nominate canary.access.
+- [ ] With attribution and remote delivery active, confirm daemon canary witnesses produce no host-alert/collector noise, host-admin access is not assigned to a target, inotify fallback stays unattributed, and overflow/watcher exit/missed witnesses/downstream loss disarm coverage.

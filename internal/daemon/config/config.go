@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sloth/sady/internal/daemon/sensor/canary"
 	"github.com/sloth/sady/internal/spec"
 	"gopkg.in/yaml.v3"
 )
@@ -51,8 +52,18 @@ type Sources struct {
 }
 
 type Canary struct {
-	Enabled bool     `yaml:"enabled"`
-	Paths   []string `yaml:"paths"`
+	Enabled          bool          `yaml:"enabled"`
+	Paths            []string      `yaml:"paths"`
+	Mode             string        `yaml:"mode,omitempty"`
+	PermissionAction string        `yaml:"permission_action,omitempty"`
+	FailurePolicy    string        `yaml:"failure_policy,omitempty"`
+	ResponseDeadline spec.Duration `yaml:"response_deadline,omitempty"`
+	RotateEvery      spec.Duration `yaml:"rotate_every,omitempty"`
+	RetainFor        spec.Duration `yaml:"retain_for,omitempty"`
+}
+
+func (c Canary) Options() canary.Options {
+	return canary.Options{Paths: c.Paths, Mode: c.Mode, PermissionAction: c.PermissionAction, FailurePolicy: c.FailurePolicy, ResponseDeadline: c.ResponseDeadline.Duration, RotateEvery: c.RotateEvery.Duration, RetainFor: c.RetainFor.Duration}
 }
 
 type Collector struct {
@@ -148,6 +159,11 @@ func (c Config) Validate() error {
 	for _, path := range c.Canary.Paths {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 			errs = append(errs, fmt.Errorf("canary path %q must be clean and absolute", path))
+		}
+	}
+	if c.Canary.Enabled {
+		if err := c.Canary.Options().Validate(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if c.Collector.URL != "" {

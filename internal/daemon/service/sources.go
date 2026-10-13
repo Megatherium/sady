@@ -1,35 +1,48 @@
 package service
 
 import (
+	"context"
 	"strings"
 
 	"github.com/sloth/sady/internal/daemon/config"
 	"github.com/sloth/sady/internal/daemon/sensor/audit"
+	"github.com/sloth/sady/internal/daemon/sensor/canary"
 	"github.com/sloth/sady/internal/daemon/sensor/falco"
 	"github.com/sloth/sady/internal/daemon/sensor/kernel"
 	"github.com/sloth/sady/internal/daemon/source"
 	"github.com/sloth/sady/internal/spec"
 )
 
-func newSources(c config.Config) *source.Supervisor {
+func newSources(c config.Config) (*source.Supervisor, *canary.Adapter) {
 	s := source.New(source.Options{})
 	register := func(name string, caps ...source.Capability) {
 		if err := s.Register(source.Unavailable(name, name+" adapter is not implemented", caps...)); err != nil {
 			panic(err) // Static internal catalog; invalid registrations are a code bug.
 		}
 	}
-	for _, adapter := range []source.Source{kernel.New(), falco.New(c.Sources.FalcoJSON), audit.New(c.Sources.AuditManage)} {
+	native := kernel.New()
+	for _, adapter := range []source.Source{native, falco.New(c.Sources.FalcoJSON), audit.New(c.Sources.AuditManage)} {
 		if err := s.Register(adapter); err != nil {
 			panic(err)
 		}
 	}
+	var canaries *canary.Adapter
 	if c.Canary.Enabled {
-		register("canary", source.Capability{Objective: source.Canary, Mode: source.Event, NeedsAttribution: true})
+		canaries = canary.New(c.Canary.Options(), func(ctx context.Context, objects []canary.Object) error {
+			watched := make([]kernel.Object, 0, len(objects))
+			for _, o := range objects {
+				watched = append(watched, kernel.Object{Device: o.Device, Inode: o.Inode})
+			}
+			return native.SetObjects(ctx, watched)
+		})
+		if err := s.Register(canaries); err != nil {
+			panic(err)
+		}
 	}
 	if c.Sources.NftManage {
 		register("network", source.Capability{Objective: source.Egress, Mode: source.Event, NeedsAttribution: true})
 	}
-	return s
+	return s, canaries
 }
 
 func (s *Service) evaluate(r spec.DaemonRequirements, bindingReady bool, bindingReason string, target source.Target) ([]Requirement, []string) {
@@ -38,7 +51,27 @@ func (s *Service) evaluate(r spec.DaemonRequirements, bindingReady bool, binding
 	} else {
 		target.AttributionReady = s.identities.StoreReady(target.StoreID)
 	}
-	return evaluateCoverage(r, bindingReady, bindingReason, source.CoverageFor(s.sourceStatuses(), target))
+	rows := source.CoverageFor(s.sourceStatuses(), target)
+	s.applyCanaryCoverage(rows, target.Ref)
+	return evaluateCoverage(r, bindingReady, bindingReason, rows)
+}
+
+func (s *Service) applyCanaryCoverage(rows []source.Coverage, ref string) {
+	v := canary.View{Reason: "host-only canary registry is unavailable"}
+	if s.canaries != nil {
+		v = s.canaries.View(ref)
+	}
+	if v.Ready {
+		return
+	}
+	for i := range rows {
+		if rows[i].Objective == source.Canary {
+			for j := range rows[i].Mechanisms {
+				rows[i].Mechanisms[j].Met = false
+				rows[i].Mechanisms[j].Reason = v.Reason
+			}
+		}
+	}
 }
 
 // Remote heartbeat expiry, spool exhaustion and writer faults disarm coverage

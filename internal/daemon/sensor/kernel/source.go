@@ -123,7 +123,7 @@ func NewWithBackend(b Backend) *Adapter { return &Adapter{backend: b, gate: make
 func (*Adapter) Name() string           { return "ebpf" }
 func Capabilities() []source.Capability {
 	var caps []source.Capability
-	for _, o := range []string{source.EventTime, source.Processes, source.Namespaces, source.Denials} {
+	for _, o := range []string{source.EventTime, source.Processes, source.Namespaces, source.Denials, source.Canary} {
 		caps = append(caps, source.Capability{Objective: o, Mode: source.Event, NeedsAttribution: true})
 	}
 	return caps

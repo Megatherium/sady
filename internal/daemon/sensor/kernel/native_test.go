@@ -29,7 +29,7 @@ func TestNativeRecordABIAndHostCORERelocations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(spec.Programs) != 6 || spec.Maps["events"].MaxEntries != 4<<20 || spec.Maps["pending_calls"].MaxEntries != 32768 {
+	if len(spec.Programs) != 7 || spec.Maps["events"].MaxEntries != 4<<20 || spec.Maps["pending_calls"].MaxEntries != 32768 {
 		t.Fatal("native attachment/maps are incomplete")
 	}
 	kernel, err := btf.LoadKernelSpec()
@@ -333,11 +333,11 @@ func TestNativeELFMatchesSource(t *testing.T) {
 	if err == nil {
 		version, err = exec.CommandContext(t.Context(), compiler, "--version").Output()
 	}
-	if err != nil || !strings.Contains(string(version), "clang version 23.1.2 ") {
+	if err != nil || !strings.Contains(string(version), "clang version 23.1.3 ") {
 		if os.Getenv("SADY_TEST_BPF_GENERATION") == "1" {
-			t.Fatal("ELF drift check requires clang 23.1.2")
+			t.Fatal("ELF drift check requires clang 23.1.3")
 		}
-		t.Skip("ELF drift check requires pinned clang 23.1.2; set SADY_TEST_BPF_GENERATION=1 to require it")
+		t.Skip("ELF drift check requires pinned clang 23.1.3; set SADY_TEST_BPF_GENERATION=1 to require it")
 	}
 	// Read the source in this test process as well: go test's result cache does
 	// not track input files opened only by the generator subprocess.
@@ -359,7 +359,7 @@ func TestNativeELFMatchesSource(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(checked, generated) {
-			t.Fatalf("%s diverges from source; run go generate ./internal/daemon/sensor/kernel using clang 23.1.2", name)
+			t.Fatalf("%s diverges from source; run go generate ./internal/daemon/sensor/kernel using clang 23.1.3", name)
 		}
 	}
 }

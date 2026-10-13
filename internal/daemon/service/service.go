@@ -23,6 +23,7 @@ import (
 	ruleeval "github.com/sloth/sady/internal/daemon/evaluate"
 	"github.com/sloth/sady/internal/daemon/identity"
 	"github.com/sloth/sady/internal/daemon/protocol"
+	"github.com/sloth/sady/internal/daemon/sensor/canary"
 	"github.com/sloth/sady/internal/daemon/source"
 	"github.com/sloth/sady/internal/daemon/store"
 	"github.com/sloth/sady/internal/engine"
@@ -123,6 +124,7 @@ type TargetStatus struct {
 	Snapshot    *PollStatus           `json:"snapshot,omitempty"`
 	Attribution identity.TargetHealth `json:"attribution"`
 	Evaluation  ruleeval.Status       `json:"evaluation"`
+	Canary      *canary.View          `json:"canary,omitempty"`
 }
 
 type Status struct {
@@ -181,6 +183,7 @@ type Service struct {
 	prepareTTL         time.Duration
 	compactAtBytes     int64
 	sources            *source.Supervisor
+	canaries           *canary.Adapter
 	policies           map[string]*spec.Spec
 	polls              map[string]*pollSlot
 	verifier           *verify.Verifier
@@ -218,7 +221,7 @@ func newWithInventories(c config.Config, inventories map[string]engine.Inventory
 		locks[store.ID] = make(chan struct{}, 1)
 	}
 	s := &Service{Config: c, prepared: make(map[string]prepared), bindingAttempts: make(map[string]bindingAttempt), targets: make(map[string]BoundTarget), incidents: make(map[string]Incident), inventories: inventories, reconcileLocks: locks, pendingRemovals: make(map[string]map[string]struct{}), lastEventReconcile: make(map[string]time.Time), bootID: string(bytes.TrimSpace(bootID)), storeTimeout: timeout, prepareTTL: defaultPrepareTTL, compactAtBytes: compactGrowthBytes, policies: make(map[string]*spec.Spec), polls: make(map[string]*pollSlot), verifier: verify.New()}
-	s.sources = newSources(c)
+	s.sources, s.canaries = newSources(c)
 	s.identities = identity.New(s.bootID, nil, nil)
 	s.identityScans = make(chan identityScan, 1)
 	s.rules = ruleeval.New(nil)
@@ -556,7 +559,9 @@ func hexID(id string, size int) bool {
 }
 
 func (s *Service) coverage(storeID string, statuses []source.Status) []Requirement {
-	checks, _ := evaluateCoverage(spec.DaemonRequirements{Required: true, EventTime: true, CanaryAttribution: true, RemoteDelivery: true, ContinuousEvents: true}, false, "binding is evaluated per configured store", source.CoverageFor(statuses, source.Target{StoreID: storeID, AttributionReady: s.identities.StoreReady(storeID)}))
+	rows := source.CoverageFor(statuses, source.Target{StoreID: storeID, AttributionReady: s.identities.StoreReady(storeID)})
+	s.applyCanaryCoverage(rows, "")
+	checks, _ := evaluateCoverage(spec.DaemonRequirements{Required: true, EventTime: true, CanaryAttribution: true, RemoteDelivery: true, ContinuousEvents: true}, false, "binding is evaluated per configured store", rows)
 	return checks
 }
 
@@ -585,7 +590,17 @@ func (s *Service) status(storeID string, uid uint32) Status {
 		coverage := source.CoverageFor(statuses, source.Target{Ref: target.TargetRef, StoreID: target.Key.StoreID, AttributionReady: attribution.Ready && target.Phase == "monitoring"})
 		snapshot := s.pollStatusLocked(target, time.Now())
 		applyPollCoverage(coverage, snapshot, target.Phase == "monitoring" && s.pollRunning)
-		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage, Snapshot: snapshot, Attribution: attribution, Evaluation: s.rules.Status(target.Key.String())})
+		s.applyCanaryCoverage(coverage, target.TargetRef)
+		var canaryView *canary.View
+		if s.canaries != nil {
+			v := s.canaries.View(target.TargetRef)
+			if target.Phase != "monitoring" {
+				v.Ready = false
+				v.Reason = "target is no longer verified and monitoring"
+			}
+			canaryView = &v
+		}
+		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage, Snapshot: snapshot, Attribution: attribution, Evaluation: s.rules.Status(target.Key.String()), Canary: canaryView})
 		if target.Phase == "monitoring" {
 			result.Binding = "active"
 			result.Coverage[0].Met = true

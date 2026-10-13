@@ -179,7 +179,7 @@ func (r *Reducer) Event(in EventInput) Result {
 		}
 	}
 	if o.Kind == "canary.access" {
-		if (o.Result == "succeeded" || o.Result == "observed") && objectMatch(in, now) && in.Object.Kind == "canary" && in.Object.AbsentFromTarget {
+		if (o.Result == "succeeded" || o.Result == "observed") && objectMatch(in, now) && in.Object.Kind == "canary" && in.Object.AbsentFromTarget && sourceReady(in, source.EventTime) && !o.SourceTime.IsZero() && !o.SourceTime.Before(in.Object.At) && o.SourceTime.Before(in.Object.ValidUntil) {
 			rule, title, severity, strong = "canary.access", "verified access to a host-only canary", finding.Critical, true
 			e.Object = in.Object
 		} else {

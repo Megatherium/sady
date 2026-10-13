@@ -183,4 +183,18 @@ int on_open(u64 *ctx) {
  // Security hook entry proves an attempt on this inode, not successful open.
  submit(e,0); return 0;
 }
+// The return hook proves completion after security and filesystem open checks.
+// This path covers existing regular canaries; entry-only attempts stay kind 5.
+SEC("fexit/vfs_open")
+int on_open_done(u64 *ctx) {
+ if ((s64)ctx[2]!=0) return 0;
+ struct file *f=(void *)ctx[1]; struct inode *i=0; struct super_block *sb=0;
+ struct object k={};
+ if (READ(i,&f->f_inode) || !i || READ(k.inode,&i->i_ino) ||
+ READ(sb,&i->i_sb) || !sb || READ(k.device,&sb->s_dev)) { loss(1); return 0; }
+ u32 zero=0; void *objects=lookup(&object_sets,&zero);
+ if ((!objects || !lookup(objects,&k)) && !lookup(&witness_objects,&k)) return 0;
+ struct event *e=begin(6,current_task()); if (!e) return 0;
+ e->inode=k.inode; e->device=k.device; submit(e,0); return 0;
+}
 char LICENSE[] SEC("license")="GPL";
