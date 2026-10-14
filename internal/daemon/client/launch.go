@@ -88,17 +88,17 @@ func Start(ctx context.Context, eng engine.Engine, req engine.RunRequest, opts O
 	bindRaw, _ := json.Marshal(service.BindRequest{LaunchID: prep.LaunchID, ContainerID: id})
 	bindResp, err := protocol.Call(ctx, opts.Socket, protocol.Request{Method: "bind", StoreID: prep.StoreID, Payload: bindRaw})
 	if err != nil {
-		return bindFailure(eng, id, started, strict, opts.Logger, fmt.Errorf("daemon bind unavailable: %w", err))
+		return bindUncertain(eng, id, started, strict, opts.Logger, fmt.Errorf("daemon bind unavailable: %w", err))
 	}
 	if bindResp.Error != nil {
 		return bindFailure(eng, id, started, strict, opts.Logger, fmt.Errorf("daemon bind %s: %s", bindResp.Error.Code, bindResp.Error.Message))
 	}
 	var target service.BoundTarget
 	if err := decodeData(bindResp, &target); err != nil {
-		return bindFailure(eng, id, started, strict, opts.Logger, err)
+		return bindUncertain(eng, id, started, strict, opts.Logger, err)
 	}
 	if target.Key.ContainerID != id || target.Key.LaunchID != prep.LaunchID || target.Key.StoreID != prep.StoreID {
-		return bindFailure(eng, id, started, strict, opts.Logger, errors.New("daemon returned a different bound identity"))
+		return bindUncertain(eng, id, started, strict, opts.Logger, errors.New("daemon returned a different bound identity"))
 	}
 	opts.Logger.Info("daemon bound immutable target", "id", id, "gap", target.StartToBindGap)
 	return Result{ID: id, Bound: true}, nil
@@ -113,6 +113,16 @@ func runLocal(ctx context.Context, eng engine.Engine, req engine.RunRequest) (Re
 		return Result{}, fmt.Errorf("Podman returned a non-full container ID %q; launch may be running", id)
 	}
 	return Result{ID: id}, nil
+}
+
+func bindUncertain(eng engine.Engine, id string, started time.Time, strict bool, log *slog.Logger, reason error) (Result, error) {
+	if !strict {
+		// Binding may have committed before its reply was lost. Treat action
+		// ownership as transferred until an operator resolves this gap.
+		log.Warn("daemon binding uncertain; local breach action disabled because daemon may own target", "id", id, "exposure_window", time.Since(started), "error", reason)
+		return Result{ID: id, Bound: true}, nil
+	}
+	return bindFailure(eng, id, started, strict, log, reason)
 }
 
 func bindFailure(eng engine.Engine, id string, started time.Time, strict bool, log *slog.Logger, reason error) (Result, error) {

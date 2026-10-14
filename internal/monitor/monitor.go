@@ -48,8 +48,8 @@ type Options struct {
 	// NoRun attaches to an already-running container instead of starting a
 	// new one.
 	NoRun bool
-	// Start may prepare, launch and bind a managed target. Local breach action
-	// remains enabled until verified daemon interdiction takes ownership.
+	// Start may prepare, launch and bind a managed target. Binding transfers
+	// containment ownership to the daemon, including its observe-only policy.
 	Start func(context.Context, engine.RunRequest) (StartResult, error)
 }
 
@@ -131,6 +131,10 @@ func (m *Monitor) Run(ctx context.Context) (Result, error) {
 			return res, fmt.Errorf("attached container has no immutable ID")
 		}
 		target = st.ID
+		// A managed launch may already be owned by a daemon, including one
+		// currently unavailable to this attaching reporter. Its label cannot
+		// authorize a second local containment actor.
+		bound = st.Labels["sady.managed"] == "true"
 		res.ContainerID = st.ID
 	} else {
 		req := engine.RunRequest{
@@ -193,14 +197,12 @@ func (m *Monitor) Run(ctx context.Context) (Result, error) {
 			break
 		}
 
-		// Until verified daemon interdiction exists, the CLI owns the spec's
-		// breach action for both bound and local-only targets. The daemon must
-		// take ownership in the same change that removes this local action.
+		// Bound targets have one action owner: the daemon's host policy.
 		// Containment action only fires once, and only for the configured
 		// severity: an agent that merely calls mount() is not grounds for
 		// killing it, but a critical finding already means containment
 		// failed.
-		if !acted && any && worst >= actionSev && m.opts.Spec.Monitor.ActionOnBreach != "log" {
+		if !bound && !acted && any && worst >= actionSev && m.opts.Spec.Monitor.ActionOnBreach != "log" {
 			acted = true
 			action := m.opts.Spec.Monitor.ActionOnBreach
 			log.Error("containment threshold reached, taking action", "action", action, "worst", worst.String())

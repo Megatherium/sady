@@ -19,7 +19,9 @@ import (
 	"time"
 )
 
-const Version = 1
+// Version 2 transfers bound-target action ownership to the daemon. Reject v1
+// launchers, which may independently act after binding.
+const Version = 2
 const MaxFrame = 1 << 20
 const Deadline = 5 * time.Second
 

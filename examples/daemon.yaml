@@ -32,6 +32,6 @@ collector:
   heartbeat: 10s
   max_spool_bytes: 1073741824
 interdict:
-  action: log
+  action: log # Bound targets use this host policy; freeze/kill require verified critical evidence.
   auto_rules: [canary.access, boundary.host_namespace]
   require_confirmed_identity: true

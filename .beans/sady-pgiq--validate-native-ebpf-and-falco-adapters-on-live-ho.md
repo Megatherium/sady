@@ -5,7 +5,7 @@ status: todo
 type: task
 priority: low
 created_at: 2026-09-30T12:47:20Z
-updated_at: 2026-10-14T08:08:34Z
+updated_at: 2026-10-14T08:57:04Z
 parent: sady-hhq1
 blocked_by:
     - sady-32z0
@@ -51,3 +51,11 @@ Use a disposable supported Linux x86_64 host with cgroup v2, readable BTF and us
 - [ ] Probe actual pasta/slirp4netns helpers across rootless network modes; document exclusive ownership evidence or the current exclusion. Never install a helper-wide rule or promote source-IP/UID joins into matched packet coverage.
 - [ ] Test NFLOG sequence/socket/downstream loss and sustained packet bursts, independent enforcement/observation health, stale target-table removal, multiple manager locks, crashes/partial installation/lost echo, table replacement and operator changes during rollback. Confirm generated witness traffic produces no findings or collector evidence.
 - [ ] Record conntrack availability, original-tuple context and ambiguity/zone limits; context and an empty flow table must never satisfy denied-attempt attribution or enforcement.
+
+
+## Containment validation added by sady-4cm5
+
+- [ ] On a disposable rootful and rootless Podman host, opt into freeze/kill for the two allowlisted critical rules; demonstrate actual critical nomination, durable intent before command, exact-ID readback, and refusal of High/attempt/denial/gap-only findings. Record engine/version/cgroup topology and privilege limitations.
+- [ ] Crash the daemon before action and after pause/kill but before result persistence; confirm only pending decisions resume, already-applied state suppresses a second command, and completed/uncertain/reset incidents never auto-rearm. Exercise container restart, PID/cgroup/name reuse and endpoint timeout without redirecting action.
+- [ ] Run a bound CLI alongside the daemon, attach another CLI to the managed target, and disrupt the bind reply after commit. Confirm one breach actor, v1 launch refusal by the v2 socket, retained local-only actions, serialized root reset/unfreeze, and persistent pause after daemon exit. Verify the documented out-of-band full-ID unpause procedure.
+- [ ] Migrate an attributable task outside the target cgroup before pause/kill, confirm the task is not signalled as a host PID, and retain its potentially-uncontained count and explicit uncertainty. Compare rootless engine readback against independent host observations and report falsifiable store claims as the documented trust boundary.

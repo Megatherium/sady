@@ -111,7 +111,16 @@ func testRequest(t *testing.T, s spec.Spec) engine.RunRequest {
 	return engine.RunRequest{Spec: completed, Args: args}
 }
 
-func startServer(t *testing.T, strictHost bool, store *testStore) (string, func()) {
+type replyHook struct {
+	protocol.Handler
+	hook func(protocol.Request, protocol.Response) protocol.Response
+}
+
+func (h replyHook) Handle(c context.Context, p protocol.Peer, r protocol.Request) protocol.Response {
+	return h.hook(r, h.Handler.Handle(c, p, r))
+}
+
+func startServer(t *testing.T, strictHost bool, store *testStore, hooks ...func(protocol.Request, protocol.Response) protocol.Response) (string, func()) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "sady.sock")
 	l, err := protocol.Listen(path, nil)
@@ -128,9 +137,13 @@ func startServer(t *testing.T, strictHost bool, store *testStore) (string, func(
 		c.Launch.OnDaemonAbsent = "refuse"
 	}
 	svc := service.NewWithInventories(c, map[string]engine.Inventory{"own-store": store})
+	var handler protocol.Handler = svc
+	if len(hooks) > 0 {
+		handler = replyHook{svc, hooks[0]}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- protocol.Serve(ctx, l, svc) }()
+	go func() { done <- protocol.Serve(ctx, l, handler) }()
 	return path, func() { cancel(); <-done }
 }
 
@@ -147,6 +160,43 @@ func TestPrepareRunBindUsesFullIdentity(t *testing.T) {
 	}
 	if len(eng.actions) != 0 {
 		t.Fatalf("unexpected action: %v", eng.actions)
+	}
+}
+
+func TestCommittedBindWithUnusableReplySuppressesLocalActor(t *testing.T) {
+	for _, kind := range []string{"malformed reply", "different identity"} {
+		t.Run(kind, func(t *testing.T) {
+			store := &testStore{}
+			path, stop := startServer(t, false, store, func(req protocol.Request, resp protocol.Response) protocol.Response {
+				if req.Method == "bind" && resp.Error == nil {
+					if kind == "malformed reply" {
+						resp.Data = "unusable"
+					} else {
+						target := resp.Data.(service.BoundTarget)
+						target.Key.ContainerID = strings.Repeat("b", 64)
+						resp.Data = target
+					}
+				}
+				return resp
+			})
+			defer stop()
+			eng := &testEngine{store: store}
+			result, err := Start(t.Context(), eng, testRequest(t, spec.Default()), testOptions(path))
+			if err != nil || !result.Bound || len(eng.actions) != 0 {
+				t.Fatalf("uncertain ownership rearmed local actor: %+v %v actions=%v", result, err, eng.actions)
+			}
+			status, err := protocol.Call(t.Context(), path, protocol.Request{Method: "status"})
+			var state service.Status
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := decodeData(status, &state); err != nil {
+				t.Fatal(err)
+			}
+			if len(state.Targets) != 1 || state.Targets[0].Key.ContainerID != testID {
+				t.Fatal("test did not commit the real binding")
+			}
+		})
 	}
 }
 

@@ -232,7 +232,7 @@ func TestAttachDoesNotStartContainer(t *testing.T) {
 	}
 }
 
-func TestBoundMonitorKeepsLocalActionUntilDaemonInterdiction(t *testing.T) {
+func TestBoundMonitorTransfersActionOwnershipToDaemon(t *testing.T) {
 	s := testSpec(t)
 	s.Monitor.ActionOnBreach = "kill"
 	bad := runningState()
@@ -246,8 +246,25 @@ func TestBoundMonitorKeepsLocalActionUntilDaemonInterdiction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.ContainerID != bad.ID || len(e.actions) != 1 || e.actions[0] != "kill" || len(e.actionTargets) != 1 || e.actionTargets[0] != bad.ID || len(e.inspectTargets) != 1 || e.inspectTargets[0] != bad.ID {
-		t.Fatalf("bound monitor skipped local action or used a name: result=%+v actions=%v targets=%v inspect=%v", result, e.actions, e.actionTargets, e.inspectTargets)
+	if result.ContainerID != bad.ID || len(e.actions) != 0 || len(e.inspectTargets) != 1 || e.inspectTargets[0] != bad.ID {
+		t.Fatalf("bound monitor acted or used a name: result=%+v actions=%v targets=%v inspect=%v", result, e.actions, e.actionTargets, e.inspectTargets)
+	}
+}
+
+func TestAttachToManagedTargetDoesNotIntroduceAnotherActor(t *testing.T) {
+	s := testSpec(t)
+	s.Monitor.ActionOnBreach = "kill"
+	bad := runningState()
+	bad.Privileged = true
+	bad.Labels = map[string]string{"sady.managed": "true"}
+	e := &fakeEngine{states: []engine.State{bad}}
+	m := newMonitor(t, s, e, &bytes.Buffer{}, true)
+	m.opts.NoRun = true
+	if _, err := m.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.actions) != 0 {
+		t.Fatalf("attach introduced actor: %v", e.actions)
 	}
 }
 

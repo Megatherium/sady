@@ -135,11 +135,19 @@ func (s *Service) recordCandidate(candidate ruleeval.Candidate) error {
 	}
 	now := time.Now()
 	incident := Incident{ID: candidate.ID, Target: target.Key, Action: "log", Phase: "candidate", RuleID: candidate.RuleID, EvidenceIDs: append([]string(nil), candidate.EvidenceIDs...), Candidate: &owned, IntentAt: now, UpdatedAt: now}
-	if err := s.persist("incident", incident); err != nil {
+	// The reducer nominates only matched critical evidence. Host policy adds
+	// the allowlist and a durable init anchor; all other candidates stay log-only.
+	if s.journal != nil && s.journal.Err() == nil && s.autoRule(candidate.RuleID) && !s.hasActionLocked(target.Key) && !candidate.At.IsZero() && !candidate.At.After(now) && now.Sub(candidate.At) <= ruleeval.Window {
+		if slot := s.polls[parts[1]+":"+parts[2]]; slot != nil && slot.durable.Init.PID == target.InitPID && slot.durable.Init.StartTicks != 0 {
+			incident.Action, incident.Phase, incident.Init = s.Config.Interdict.Action, "pending", slot.durable.Init
+		}
+	}
+	if err := s.saveIncidentLocked(incident); err != nil {
 		return err
 	}
-	s.incidents[incident.ID] = incident
-	s.candidateLatches[latch] = incident.ID
+	if incident.Phase == "pending" {
+		s.wakeActions(target.Key.StoreID)
+	}
 	return nil
 }
 

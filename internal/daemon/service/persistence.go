@@ -8,15 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/sloth/sady/internal/daemon/action"
 	"github.com/sloth/sady/internal/daemon/config"
 	ruleeval "github.com/sloth/sady/internal/daemon/evaluate"
 	"github.com/sloth/sady/internal/daemon/store"
 	"github.com/sloth/sady/internal/engine"
 	"github.com/sloth/sady/internal/engine/podman"
+	"github.com/sloth/sady/internal/hostproc"
 	"github.com/sloth/sady/internal/spec"
 	"github.com/sloth/sady/internal/verify"
 )
@@ -57,8 +58,9 @@ type bindingAttempt struct {
 }
 
 type targetDelete struct {
-	StoreID     string `json:"store_id"`
-	ContainerID string `json:"container_id"`
+	StoreID     string    `json:"store_id"`
+	ContainerID string    `json:"container_id"`
+	At          time.Time `json:"at,omitempty"`
 }
 
 type Incident struct {
@@ -72,6 +74,9 @@ type Incident struct {
 	Result      string              `json:"result,omitempty"`
 	IntentAt    time.Time           `json:"intent_at"`
 	UpdatedAt   time.Time           `json:"updated_at"`
+	Init        hostproc.Identity   `json:"action_init,omitempty"`
+	Outcome     *action.Result      `json:"outcome,omitempty"`
+	RetiredAt   time.Time           `json:"retired_at,omitempty"`
 }
 
 type RecoveryNotice struct {
@@ -330,23 +335,24 @@ func (s *Service) replay(records []store.Record) error {
 			if err := decodeRecord(record.Data, &value); err != nil {
 				return err
 			}
-			s.deleteTargetLocked(value.StoreID + ":" + value.ContainerID)
+			s.deleteTargetLocked(value.StoreID+":"+value.ContainerID, value.At)
 		case "incident":
 			var value Incident
 			if err := decodeRecord(record.Data, &value); err != nil {
 				return err
 			}
-			s.incidents[value.ID] = value
+			s.setIncidentLocked(value)
+		case "incident_delete":
+			var value incidentDelete
+			if err := decodeRecord(record.Data, &value); err != nil {
+				return err
+			}
+			s.deleteIncidentLocked(value.ID)
 		default:
 			return fmt.Errorf("unknown journal record kind %q", record.Kind)
 		}
 	}
-	for id, incident := range s.incidents {
-		target, retained := s.targets[incident.Target.StoreID+":"+incident.Target.ContainerID]
-		if retained && sameTargetKey(target.Key, incident.Target) && incident.RuleID != "" && incident.Phase != "reset" {
-			s.candidateLatches[incident.Target.String()+"\x00"+incident.RuleID] = id
-		}
-	}
+	s.rebuildIncidentIndexesLocked()
 	for _, value := range pending {
 		s.failures = append(s.failures, BindingFailure{StoreID: value.StoreID, LaunchID: value.LaunchID, ContainerID: value.ContainerID, Code: "binding_interrupted", Reason: "daemon exited after bind attempt but before verified binding", At: value.At})
 	}
@@ -367,7 +373,13 @@ func (s *Service) replay(records []store.Record) error {
 			s.targets[key] = value
 		}
 	}
-	return s.pruneFinalizedLocked(time.Now())
+	if err := s.pruneFinalizedLocked(time.Now()); err != nil {
+		return err
+	}
+	if len(s.incidents) > maxIncidents || s.pendingActionCount > maxPendingActions {
+		return fmt.Errorf("recovered active incident state exceeds capacity; journal preserved for operator reconciliation")
+	}
+	return nil
 }
 
 func decodeRecord(raw json.RawMessage, into any) error {
@@ -406,25 +418,30 @@ func (s *Service) pruneFinalizedLocked(now time.Time) error {
 			at = entry.target.BoundAt
 		}
 		if i < len(finalized)-maxFinalizedTargets || now.Sub(at) > finalizedRetention {
-			if err := s.persist("target_delete", targetDelete{StoreID: entry.target.Key.StoreID, ContainerID: entry.target.Key.ContainerID}); err != nil {
+			if err := s.persist("target_delete", targetDelete{StoreID: entry.target.Key.StoreID, ContainerID: entry.target.Key.ContainerID, At: now}); err != nil {
 				return err
 			}
-			s.deleteTargetLocked(entry.key)
+			s.deleteTargetLocked(entry.key, now)
 		}
 	}
-	return nil
+	return s.pruneIncidentsLocked(now)
 }
 
-// Callers durably record deletion first. Incident evidence is retained, but
-// no in-memory rule latch or correlation window outlives its target.
-func (s *Service) deleteTargetLocked(key string) {
+// Callers durably record deletion first. Recent incident history is retained
+// within its own bound; no live rule/action latch outlives its target.
+func (s *Service) deleteTargetLocked(key string, at time.Time) {
 	if target, ok := s.targets[key]; ok {
-		prefix := target.Key.String() + "\x00"
-		for latch := range s.candidateLatches {
-			if strings.HasPrefix(latch, prefix) {
-				delete(s.candidateLatches, latch)
+		// Expiring a finalized target must not restart its incident clock.
+		if target.Phase == "finalized" {
+			finalized := target.FinalizedAt
+			if finalized.IsZero() {
+				finalized = target.BoundAt
+			}
+			if at.IsZero() || (!finalized.IsZero() && finalized.Before(at)) {
+				at = finalized
 			}
 		}
+		s.retireTargetIncidentsLocked(target.Key, at)
 		s.rules.Forget(target.Key.String())
 		if s.canaries != nil {
 			s.canaries.Forget(target.Key.String())
@@ -435,8 +452,8 @@ func (s *Service) deleteTargetLocked(key string) {
 	delete(s.polls, key)
 }
 
-// RecordIncidentIntent syncs an immutable-target action intent. The action
-// executor arrives in a later slice; it must call this before any side effect.
+// RecordIncidentIntent syncs an immutable-target intent for callers recording
+// external decisions. Automatic execution requires a reducer candidate too.
 func (s *Service) RecordIncidentIntent(key TargetKey, id, action string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -455,10 +472,9 @@ func (s *Service) RecordIncidentIntent(key TargetKey, id, action string) error {
 	}
 	now := time.Now()
 	incident := Incident{ID: id, Target: key, Action: action, Phase: "pending", IntentAt: now, UpdatedAt: now}
-	if err := s.persist("incident", incident); err != nil {
+	if err := s.saveIncidentLocked(incident); err != nil {
 		return err
 	}
-	s.incidents[id] = incident
 	return nil
 }
 
@@ -493,10 +509,9 @@ func (s *Service) RecordActionResult(id, result string, verified bool) error {
 		incident.Phase = "verified"
 	}
 	incident.Result, incident.UpdatedAt = result, time.Now()
-	if err := s.persist("incident", incident); err != nil {
+	if err := s.saveIncidentLocked(incident); err != nil {
 		return err
 	}
-	s.incidents[id] = incident
 	return nil
 }
 
@@ -511,21 +526,17 @@ func (s *Service) resetIncidents(targetKey string) (int, bool, error) {
 			break
 		}
 	}
-	for id, incident := range s.incidents {
-		if incident.Target.String() != targetKey {
-			continue
-		}
+	for _, id := range orderedKeys(s.incidentTargets[targetKey]) {
+		incident := s.incidents[id]
 		known = true
 		if incident.Phase == "reset" {
 			continue
 		}
 		incident.Phase, incident.UpdatedAt = "reset", time.Now()
-		if err := s.persist("incident", incident); err != nil {
+		if err := s.saveIncidentLocked(incident); err != nil {
 			return count, known, err
 		}
-		s.incidents[id] = incident
 		count++
-		delete(s.candidateLatches, incident.Target.String()+"\x00"+incident.RuleID)
 	}
 	return count, known, nil
 }

@@ -340,7 +340,7 @@ requirement and the mechanism that satisfies it; unmet strict requirements
 refuse launch rather than silently falling back to polling.
 
 The daemon control plane is available through `sady daemon -f
-examples/daemon.yaml`. The socket uses protocol version 1 with a four-byte
+examples/daemon.yaml`. The socket uses protocol version 2 with a four-byte
 big-endian length prefix and a 1 MiB JSON message limit. Each connection
 handles one request. `SO_PEERCRED` authorizes registration against the
 operator-configured store owner; `reprobe`, `reset` and `unfreeze` require root.
@@ -395,10 +395,14 @@ and retries continue. Event subscriptions have ten-second leases and reconnect
 after two seconds; an idle subscription's lease expiry alone does not prove
 store failure. Independent inventory checks establish store availability.
 
-Until verified daemon interdiction is implemented, the CLI keeps the spec's
-local breach action for bound targets. The verified action slice must remove
-that local action in the same change that enables daemon actions, leaving one
-containment actor at a time.
+The daemon owns breach actions for bound targets, including observe-only
+policy. Local-only launches retain the spec's action. Version 2 rejects older
+launchers that could act locally after binding; update daemon and CLI together.
+An unusable/lost bind reply can follow a committed binding: a non-strict
+launcher then reports uncertain binding and disables local breach actions.
+A strict launcher retains its exact-ID launch-abort stop/kill procedure.
+Attaching to a container bearing `sady.managed=true` also suppresses local
+actions because it may already have a daemon owner.
 
 Reconciliation checks identity by full ID, init PID and start time. A legitimate
 container restart changes those values, leaving the target `uncertain` with no
@@ -442,12 +446,10 @@ newly installed CLI, so the socket protocol needs version negotiation in
 either layout.
 
 One `sady daemon` process runs on the host. `sady run` remains the workload
-launcher and CLI reporter. In the current slice, the CLI owns breach actions
-for every target it supervises. The verified interdiction slice transfers
-ownership for bound targets to the daemon while removing the CLI action in the
-same change. The daemon owns the Unix socket, target registry and read-only
-snapshot polling and durable remote delivery now; event sensors follow in later
-slices. Snapshot findings go to its structured log and configured collector.
+launcher and CLI reporter. The daemon owns breach actions for bound targets;
+the CLI acts for local-only launches. The daemon owns the Unix socket, target
+registry, snapshot polling, host sources, durable remote delivery and verified
+action executor. Findings go to its structured log and configured collector.
 Podman remains the authority for container lifecycle facts. The
 collector is an independent service; the daemon cannot configure its deadman
 alert from the host it watches.
@@ -705,8 +707,8 @@ only on a complete pass; partial reads and timeouts retain the previous value.
 A stopped scheduler, stale scan or uncertain target removes poll coverage.
 Successful polling cannot satisfy event-time requirements. Target findings are
 logged, while the control socket carries bounded counts and worst severity.
-Daemon polling performs no containment actions; the local monitor remains the
-single actor until the verified interdiction handoff.
+Polling submits verified critical candidates to the durable decision path.
+The separate executor performs and verifies actions under host policy.
 
 `boundary.uid_mapping` aggregates drift into one High finding per scan with
 a task count and up to eight PID/start-time samples. A legitimate nested user
@@ -819,14 +821,119 @@ Snapshot reduction processes at most 64 findings, highest severity first.
 Limit exhaustion emits a coverage gap. Native source IDs deduplicate by source
 plus native ID; otherwise distinct supervisor ingress IDs remain distinct.
 
-Incidents use the `candidate` phase and `log` action. One active candidate per
+Observe-only incidents use the `candidate` phase and `log` action. One active candidate per
 immutable target/rule limits journal writes; the latch survives compaction and
 restart. Reset clears the latch, but replay of the same evidence cannot rearm
 it. Target deletion/retention pruning removes correlation state and latches;
 replay rebuilds latches only for retained matching target incarnations.
-Fresh verified evidence may create a new candidate. There is no action
-executor reachable from the reducer or its consumer. The existing local breach
-action remains until the verified daemon interdiction handoff.
+Fresh verified evidence may create a new candidate. The reducer performs no
+I/O or actions. The consumer persists eligible decisions as `pending` intents
+for the separate executor; see verified containment below.
+
+### Implemented verified containment
+
+Host `interdict.action` defaults to `log` in the example configuration. Opt-in
+`freeze` or `kill` requires `require_confirmed_identity: true`, a rule in
+`auto_rules`, and a reducer-nominated matched critical incident for
+`boundary.host_namespace` or `canary.access`. High findings (including host
+network sharing and denied egress), syscall attempts, denials and coverage gaps
+never nominate actions. A durable nonzero init PID/start-tick anchor from the
+target's host scan is also required. Missing anchors leave a log-only candidate;
+an operator must resolve the gap and reset before new evidence can rearm it.
+
+An eligible decision fsyncs its exact target key, rule, complete candidate
+evidence, action and host init anchor before becoming visible to the executor.
+Its target is reported `untrusted` while any non-reset freeze/kill decision
+exists. A target-wide action latch prevents a second rule from arming another
+action. One worker per configured store reads pending work from the journaled
+registry; coalesced wake hints and a one-second ticker avoid an event queue.
+Action, reset and unfreeze share a per-store gate. Each action attempt has a
+four-second total deadline, including gate acquisition and all engine calls;
+each inspect and action command also retains the daemon's store deadline. No engine call holds the
+registry lock or runs on the attribution consumer. Gate contention defers
+pending work; an attempted but unverified result becomes terminal `uncertain`.
+
+The pending index holds at most 256 executable intents across stores; workers
+copy/sort only their store's pending IDs rather than scanning historical
+incidents on each tick. Incident transitions publish the pending index only
+after fsync. Result/reset removes pending work, while constant-time target
+action-latch lookup continues to mark a verified or uncertain decision
+untrusted until reset. A target-to-incident index supports reset, unfreeze and
+target deletion without searching unrelated history. Replay rebuilds all
+indexes from durable state; indexes themselves are not an additional journal.
+
+Incident admission is bounded to 1,024 retained records. Pending intents
+(including legacy/manual intents without an executor candidate) and all
+incidents for retained non-finalized targets are protected from eviction,
+including completed decisions and reset guards. For finalized/deleted targets,
+non-pending history retains at most the newest 256 records globally for seven
+days from the latest incident update or retirement. Retirement uses the target's
+finalization time when available, otherwise its recorded deletion time; deleting
+an already-expired finalized target does not restart the clock. Legacy deletion
+records without a timestamp use the last known incident time. Reset updates the
+history clock, so a recent operator reset is retained like a recent result.
+UTC wall-clock progress supplies the age bound; a backward clock adjustment may
+delay expiry, but count limits still apply.
+
+Pruning runs during periodic/startup reconciliation and compaction checks, and
+before new incident admission. An `incident_delete` record fsyncs before an
+incident or its indexes are removed; snapshots omit the pruned state. Active
+decisions and pending work are never evicted to admit a new one. Capacity
+exhaustion rejects new intents with a structured log error; existing results
+and resets remain writable. Resetting an active target retains its replay guard
+and therefore does not free its incident slot: finalize obsolete bindings to
+make their history eligible for retention. Recovery of a legacy journal with
+more protected records/pending intents than these limits refuses startup and
+preserves the journal for operator reconciliation instead of dropping decisions.
+Each candidate retains the existing bounded evidence/frame budget; the count
+limits do not make full raw evidence suitable for unlimited local archival.
+
+Before acting, the executor re-inspects the full 64-digit ID in the configured
+store and compares host boot, launch ID, start time, labels, recorded command,
+init PID and exact cgroup path. It reads host PID/start ticks around cgroup
+measurement, rejects root/noncanonical paths, excludes cgroups containing host
+init or the daemon, and rechecks engine identity immediately before the ID
+command. It never follows a container name or writes a store-supplied host
+cgroup path. This implementation uses **engine pause by ID** for `freeze` and
+engine SIGKILL by ID for `kill`; it installs no extra egress-cut rule and has no
+direct cgroup v2 kill or v1 freezer backend. A topology/runtime unable to pause
+reports uncertainty. Existing optional nft enforcement retains its own rules
+and lease checks.
+
+Command acknowledgement alone cannot verify an action. A fresh inspection
+must show the same incarnation paused (or unpaused for operator `unfreeze`),
+with the anchored host init and controller membership still matching. Kill
+verification requires an exited/stopped engine state and absence/reuse of the
+anchored host init. An unreadable init remains uncertainty. Polling for the
+requested state is bounded by the same four-second deadline. Lost command
+replies may still verify through readback; a timeout never implies success.
+On restart, only already-persisted pending intents retry, subject to the current
+host policy and immutable identity checks. The executor first tests the desired
+state so a crash after the side effect does not issue a second command. Completed,
+uncertain, log-only and reset incidents never automatically rearm.
+
+Results record verification method/state/error, whether the state was already
+applied, attribution readiness, known potentially uncontained task count and
+remaining uncertainty. `verified` means the requested **engine state**, subject
+to that store's trust boundary. A rootless store owner can falsify engine
+readback; its result explicitly retains this limitation and is not an independent
+host freezer proof. [Podman kill](https://docs.podman.io/en/latest/markdown/podman-kill.1.html)
+signals the main process; exit cannot prove every descendant stopped. Neither
+pause nor kill covers already-migrated or unobserved tasks, and no escaped host
+PID is automatically signalled. Every outcome retains an explicit statement
+that escape containment is not guaranteed. [Podman pause](https://docs.podman.io/en/latest/markdown/podman-pause.1.html)
+and the [kernel cgroup semantics](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+describe these mechanism boundaries.
+
+Root-only `unfreeze --target <exact-target-key>` persists a separate operator
+intent using the latest recorded freeze anchor and verifies unpause by ID.
+It preserves the breach latch; `reset` clears decisions but does not unpause.
+Both serialize with an executing action. If the daemon/state is unavailable,
+an operator can inspect the full container ID in the configured Podman store
+and use `podman --remote --url unix://<configured-socket> unpause <full-ID>`
+after checking its launch/start identity. A paused workload stays paused if
+the daemon exits. Live rootful/rootless pause/kill and restart behavior remain
+part of the disposable-host validation matrix in `sady-pgiq`/`sady-cwad`.
 
 ### Host user-namespace decision
 
@@ -917,8 +1024,8 @@ overflow and identity/history limits remain explicit loss/degraded states.
 ### Implemented kernel and Falco adapters
 
 The source catalog now registers the native adapter and optional Falco reader.
-Neither adds a containment actor. Local breach actions remain until the
-verified interdiction handoff lands.
+Both submit observations through the shared evaluator and durable decision
+path; action ownership remains with the daemon for bound targets.
 
 #### Native kernel source
 
@@ -1285,8 +1392,8 @@ history. Detected registry mutation/unavailability or watcher loss immediately
 disarms lookup and clears leases; rotation and shutdown clear them too.
 A stable measurement showing the canary visible through target mounts or host
 procfs contradicts absence and clears that target's prior leases.
-The daemon still records incident candidates with action `log`; verified
-interdiction remains a separate delivery slice.
+Canary candidates enter the shared host-policy decision path; only fresh
+independently attributed successful/observed accesses can nominate an action.
 
 Creation, alias exclusion, identity changes, rotation/retention, watcher loss,
 response ordering/deadline fallback and action-proof gates have regression
@@ -1511,7 +1618,8 @@ candidates/intents, action results and resets therefore precede any future
 executor side effect. Recovered registry snapshots enter the outbox at startup,
 including when delivery is first enabled. Remote rejection cannot prevent a
 locally journaled containment decision; spool faults and losses stay visible.
-This slice adds no containment executor and keeps the existing CLI action owner.
+Collector delivery shares durable decisions with the verified executor; remote
+delivery failure cannot block a locally journaled action.
 
 Snapshots, findings and operation, migration or uncertain observations use a
 separate memory queue. Admission never waits for network or fsync. The writer

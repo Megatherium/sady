@@ -81,6 +81,10 @@ func TestSocketFramesVersionsAndPeerCred(t *testing.T) {
 	if err != nil || resp.Error == nil || resp.Error.Code != "incompatible_version" || len(resp.Error.SupportedVersions) != 1 || resp.Error.SupportedVersions[0] != Version {
 		t.Fatalf("version response: %+v %v", resp, err)
 	}
+	resp, err = Call(ctx, path, Request{Version: 1, Method: "bind"})
+	if err != nil || resp.Error == nil || resp.Error.Code != "incompatible_version" {
+		t.Fatalf("v1 launcher accepted despite local action ownership: %+v %v", resp, err)
+	}
 	for _, raw := range [][]byte{[]byte(`{"version":1,"method":`), []byte(`{"version":1,"method":"status","extra":true}`)} {
 		resp = rawCall(t, path, raw, 0)
 		if resp.Error == nil || resp.Error.Code != "malformed_request" {

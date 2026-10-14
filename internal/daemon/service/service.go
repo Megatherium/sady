@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sloth/sady/internal/daemon/action"
 	"github.com/sloth/sady/internal/daemon/collector"
 	"github.com/sloth/sady/internal/daemon/config"
 	ruleeval "github.com/sloth/sady/internal/daemon/evaluate"
@@ -121,6 +122,7 @@ type BoundTarget struct {
 
 type TargetStatus struct {
 	BoundTarget
+	Untrusted   bool                  `json:"untrusted"`
 	Coverage    []source.Coverage     `json:"coverage"`
 	Snapshot    *PollStatus           `json:"snapshot,omitempty"`
 	Attribution identity.TargetHealth `json:"attribution"`
@@ -200,8 +202,15 @@ type Service struct {
 	hostReferenceUntil time.Time
 	readHostNamespaces func(int) (map[string]string, error)
 	candidateLatches   map[string]string
+	incidentTargets    map[string]map[string]struct{}
+	actionLatches      map[string]int
+	pendingActions     map[string]map[string]struct{}
+	pendingActionCount int
 	outbox             *collector.Outbox
 	sender             *collector.Sender
+	actionGates        map[string]chan struct{}
+	actionWake         map[string]chan struct{}
+	actionReader       action.Reader
 }
 
 func New(c config.Config) *Service {
@@ -229,6 +238,16 @@ func newWithInventories(c config.Config, inventories map[string]engine.Inventory
 	s.identityScans = make(chan identityScan, 1)
 	s.rules = ruleeval.New(nil)
 	s.candidateLatches = map[string]string{}
+	s.incidentTargets = map[string]map[string]struct{}{}
+	s.actionLatches = map[string]int{}
+	s.pendingActions = map[string]map[string]struct{}{}
+	s.actionGates = map[string]chan struct{}{}
+	s.actionWake = map[string]chan struct{}{}
+	for _, store := range c.Stores {
+		s.actionGates[store.ID] = make(chan struct{}, 1)
+		s.actionWake[store.ID] = make(chan struct{}, 1)
+	}
+	s.actionReader = hostproc.Reader{}
 	s.readHostNamespaces = (hostproc.Reader{}).Namespaces
 	s.refreshHostNamespaceReference(time.Now())
 	if c.Collector.URL != "" {
@@ -299,6 +318,35 @@ func (s *Service) Handle(ctx context.Context, peer protocol.Peer, req protocol.R
 			return protocol.Failure("malformed_request", "target_key is required")
 		}
 		if req.Method == "reset" {
+			// Serialize reset with the action worker so a queued reset cannot
+			// rearm a target while an earlier intent is still taking effect.
+			s.mu.Lock()
+			var storeID string
+			for _, t := range s.targets {
+				if t.Key.String() == target.TargetKey {
+					storeID = t.Key.StoreID
+					break
+				}
+			}
+			if storeID == "" {
+				for _, i := range s.incidents {
+					if i.Target.String() == target.TargetKey {
+						storeID = i.Target.StoreID
+						break
+					}
+				}
+			}
+			s.mu.Unlock()
+			if storeID == "" {
+				return protocol.Failure("target_unknown", "target has no recorded binding or incidents")
+			}
+			wait, cancel := context.WithTimeout(ctx, action.Timeout)
+			defer cancel()
+			release, err := s.actionGate(wait, storeID)
+			if err != nil {
+				return protocol.Failure("action_pending", err.Error())
+			}
+			defer release()
 			count, known, err := s.resetIncidents(target.TargetKey)
 			if err != nil {
 				return protocol.Failure("storage_unavailable", err.Error())
@@ -312,7 +360,7 @@ func (s *Service) Handle(ctx context.Context, peer protocol.Peer, req protocol.R
 			}
 			return protocol.Failure("target_unknown", "target has no recorded binding or incidents")
 		}
-		return protocol.Failure("target_unbound", "no verified target is bound; operator action was not performed")
+		return s.operatorUnfreeze(ctx, target.TargetKey)
 	default:
 		return protocol.Failure("unknown_method", fmt.Sprintf("unknown method %q", req.Method))
 	}
@@ -613,7 +661,7 @@ func (s *Service) status(storeID string, uid uint32) Status {
 			}
 			canaryView = &v
 		}
-		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage, Snapshot: snapshot, Attribution: attribution, Evaluation: s.rules.Status(target.Key.String()), Canary: canaryView, Network: networkView})
+		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Untrusted: s.hasActionLocked(target.Key), Coverage: coverage, Snapshot: snapshot, Attribution: attribution, Evaluation: s.rules.Status(target.Key.String()), Canary: canaryView, Network: networkView})
 		if target.Phase == "monitoring" {
 			result.Binding = "active"
 			result.Coverage[0].Met = true
@@ -639,6 +687,10 @@ func (s *Service) status(storeID string, uid uint32) Status {
 			continue
 		}
 		incident.Candidate = nil // raw candidate evidence stays in the journal
+		if incident.Outcome != nil {
+			outcome := *incident.Outcome
+			incident.Outcome = &outcome
+		}
 		incident.EvidenceIDs = append([]string(nil), incident.EvidenceIDs...)
 		result.Incidents = append(result.Incidents, incident)
 	}
@@ -777,6 +829,8 @@ func (s *Service) Run(ctx context.Context) {
 	}()
 	for _, store := range s.Config.Stores {
 		storeID := store.ID
+		workers.Add(1)
+		go func() { defer workers.Done(); s.runActions(ctx, storeID) }()
 		workers.Add(1)
 		go func() {
 			defer workers.Done()

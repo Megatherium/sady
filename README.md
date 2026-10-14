@@ -84,10 +84,10 @@ paths report gaps. See [network setup and limits](docs/daemon.md#implemented-net
 Continuous pre-execution coverage is always refused
 until a tested launch hook exists. Managed launches no longer use `--replace`;
 an existing name must be resolved explicitly.
-Until verified daemon interdiction is implemented, `sady run` still performs
-the spec's local breach action for bound targets. The action moves to the
-daemon in the same change that enables verified interdiction, so there is one
-containment actor at a time.
+Bound launches transfer breach action ownership to the daemon's host policy.
+The default is observe-only; opt-in pause/kill requires allowlisted critical
+evidence, a durable intent and fresh immutable identity checks. Local-only
+launches retain the spec's breach action. See [action verification and limits](docs/daemon.md#implemented-verified-containment).
 The daemon combines its host launch requirements with workload minimums; a
 workload cannot weaken the host requirements.
 
