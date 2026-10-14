@@ -1302,6 +1302,158 @@ sudo env SADY_TEST_CANARY=1 /tmp/sady-canary.test \
 This creates private temporary files, allows its own witness, denies a child
 open and cleans up. It does not validate all mount modes or native BPF coverage.
 
+### Implemented network observation and rules
+
+`sources.nft_manage` defaults to false. Observe mode installs no rules. When
+`conntrack` is available, the daemon records a bounded original-tuple flow
+count and up to eight examples matching a target's measured IP addresses.
+This is supplemental context: address reuse, spoofing, zones and NAT can
+make the join ambiguous. It supplies neither packet attribution coverage nor
+evidence that a denied connection was attempted. An absent tool, failed or
+oversized dump remains visible as a flow-context gap. DNS is never resolved
+while compiling policy. Flow snapshots use a separate 200ms budget and do
+not enter the denied-packet queue.
+
+Managed mode requires root in host namespaces, `CAP_NET_ADMIN`,
+`CAP_NET_RAW`, `CAP_SYS_ADMIN`, and trusted `nft`, `ip`, and `nsenter`
+executables. The first implementation supports a rootful target with exactly
+one reciprocal host veth peer and loopback. Measurement pins the network
+namespace, checks the host init PID/start ticks before and after the reads,
+and verifies both interface indices, peer relation, MAC and addresses.
+Another bound target sharing its namespace or interface makes both ambiguous.
+Host/shared namespaces, extra interfaces, non-veth paths, and rootless stores
+cannot arm policy or packet attribution.
+
+Rootless `pasta` and `slirp4netns` can originate host traffic through a helper
+or another namespace. A helper UID/process or a common translated source IP
+does not establish exclusive target packet ownership. Status names this gap,
+including the inspected network mode. No helper-wide rule is installed. Live
+rootless mapping investigations remain part of the adapter validation matrix;
+the current implementation deliberately offers no positive rootless claim.
+
+The host-wide `/run/sady-network.lock` serializes managing daemons. Each target
+gets an unpredictable `sady_net_<20 hex digits>` netdev table with an ingress
+chain on its measured host veth peer. Transactions use nft JSON, without a
+shell, flushing unrelated tables, or changing operator policies. Every
+measurement compares the full kernel table against the compiled plan;
+only object handles and anonymous counter values are ignored. Added rules,
+sets, changed verdicts, devices, hooks, priorities and named counters cause a
+gap. Deletion names the original installation handle, preserving a table
+that replaced it under the same name. Changed owned tables require operator
+reconciliation rather than deleting the change. Failed cleanup keeps the
+management lock and prevents a new adapter session from claiming recovery.
+
+`allowed_egress` accepts numeric IPs/CIDRs, `tcp://IP:port`,
+`udp://IP:port`, `internet`, and `dns`. DNS exceptions require explicit numeric
+`network.dns` servers and permit TCP/UDP port 53 to those servers; they do not
+configure the workload resolver. `internet` conservatively excludes every
+allocation in the [IANA IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/)
+and [IPv6 special-purpose registries](https://www.iana.org/assignments/iana-ipv6-special-registry/),
+including globally reachable anycast/services, deprecated ORCHID, Teredo and
+6to4, benchmarking, translation and documentation ranges. The registry
+snapshot was checked on 2026-10-14 (registry revision 2025-10-09). Multicast
+and legacy IPv4-compatible IPv6 space are also excluded. IPv6 internet
+destinations must be within `2000::/3` after exclusions. This category is not
+a continuously updated unallocated-address/BGP filter. Numeric exceptions
+can explicitly authorize special-purpose and LAN destinations; `dns` can
+authorize a configured special-purpose resolver. `disallow_host_access` drops destinations
+currently assigned to any host interface before evaluating these exceptions;
+this also blocks a host gateway resolver. Remaining packets are logged and
+dropped. ARP and IPv6 neighbor solicitation/advertisement with hop limit 255
+are the explicit bootstrap exceptions. Other L2 encapsulations/VLAN traffic
+follow the default drop. This is a destination policy, without an implicit
+established-flow or inbound-service response exception.
+
+`allowed_egress_enforced` becomes true only after exact rule readback, a
+fresh peer-to-host NFLOG witness, and a second matching identity measurement.
+The witness is an Ethernet IPv4/UDP packet to a reserved benchmark address,
+matched by a dedicated early terminal drop rule; it never reaches routing,
+ARP, DNS or a service. Witnesses stay inside the adapter and produce no
+attribution, finding or collector evidence. The lease lasts 15 seconds and
+is renewed by target scans; in-flight checks keep an existing valid lease
+until a contradiction or failure invalidates it. An independent expiry worker
+withdraws stale claims, removes unchanged owned tables for targets no longer
+scanned, and prunes their cache. A stopped target is disarmed in its status
+immediately and its rule is removed by explicit cleanup or lease expiry.
+
+NFLOG uses an exclusively bound random group without replacing an operator's
+protocol logger/group. The kernel input interface, timestamp, prefix and
+sequence accompany each bounded packet header. The service independently
+joins the interface and private rule tag to its current immutable target,
+with a 5ms consumer context and no external reads or lifecycle wait. A
+verified drop reports `network.denied_egress` at High severity with
+`matched_packet` confidence. It supplies no PID or task incarnation and
+cannot nominate containment. Conntrack context cannot produce this finding.
+An overflow, malformed record, missed sequence, reader exit or downstream
+queue loss disarms packet attribution until source reprobe. Enforcement and
+the log listener are reported separately; installed rules can continue
+dropping while observation is degraded. No claim covers packets redirected
+before the ingress hook, another network path, or tasks already outside the
+target's measured namespace.
+
+All tool calls and target refreshes have bounded contexts (two seconds),
+command output is capped at 2 MiB, the target cache at 256, rules at 128
+destination entries, and flow windows at 128. Expiry selects at most four
+installed tables per pass in rotating target order. Each removal has its own
+fresh two-second I/O budget after gate acquisition; an earlier failure cannot
+consume a later table's deadline. The lifecycle gate is released between
+removals, with at most 100ms spent waiting to acquire it for expiry. Contention
+defers cleanup without inventing a table failure; failed tables remain for
+retry with their own table-specific diagnostic. A pass can spend up to eight
+seconds on removal I/O, while stale claims are withdrawn immediately even if
+the bounded cleanup backlog takes further passes.
+
+Target refreshes, table changes and lifecycle work share one gate. Increasing
+the four snapshot workers does not parallelize network `nsenter`/`nft` work.
+The two-second refresh deadline includes waiting for that gate. Plan capacity
+using the measured refresh duration multiplied by the number of managed
+targets, plus snapshot/poll scheduling and expiry work; the resulting revisit
+interval needs margin below the 15-second lease. Observe `checked_at`,
+`valid_until`, coverage gaps and cleanup reasons under realistic load. A gate
+timeout preserves an existing lease until its original expiry and cannot
+renew it. Longer poll intervals or more workers cannot extend the lease.
+If managed target count or slow host tools exhaust that margin, reduce the
+number of managed targets or improve host measurement capacity. A parallel
+or batched refresh implementation requires a separate ownership review;
+the current implementation reports stale coverage rather than extending
+unverified enforcement claims.
+
+If a process crashes, generated
+tables may survive. A new managing session refuses existing `sady_net_`
+tables and names them for operator reconciliation; it never sweeps based on
+a prefix alone. Inspect those tables on a disposable/maintenance host and
+remove only the confirmed old installation before reprobe. Rule installation
+does not block launch: a target's first post-start scan establishes network
+coverage, and status exposes that initial gap.
+
+Regression tests cover numeric policy and port exceptions, host/LAN/metadata
+denials, rootless/shared exclusions, rule drift, bounded lookup, lease expiry,
+rollback, NFLOG loss/malformed headers and original conntrack tuples. A native
+fixture verifies compilation, readback and native NFLOG dropped packets in
+an isolated user/network namespace. Live Podman topology, supported kernels/nft versions, firewall
+ordering, rootless helpers and sustained packet bursts remain in the live
+validation bean. On a disposable privileged host:
+
+```sh
+go test -c -o /tmp/sady-network.test ./internal/daemon/sensor/network
+sudo env SADY_TEST_NETWORK=1 /tmp/sady-network.test \
+  -test.run '^TestNativeNetworkOnLiveHost$' -test.v
+```
+
+The fixture creates its own veth, namespace and tables. A second terminal
+guard prevents its packets from reaching host routing even if the tested
+policy fails. For the rule transaction/readback fixture without host root:
+
+```sh
+SADY_TEST_HOST_NETNS="$(readlink /proc/self/ns/net)" \
+  unshare --user --map-root-user --net env SADY_TEST_NETWORK_POLICY=1 \
+  /tmp/sady-network.test -test.run '^TestNativePolicyInIsolatedNamespace$' -test.v
+```
+
+The implementation follows the [nftables command and hook contract](https://netfilter.org/projects/nftables/manpage.html),
+[NFLOG interface](https://netfilter.org/projects/libnetfilter_log/doxygen/html/index.html),
+and [veth peer model](https://man7.org/linux/man-pages/man4/veth.4.html).
+
 ### Durability, coverage and decisions
 
 The registry and collector outbox use framed, checksummed journals, replaying

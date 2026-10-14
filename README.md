@@ -77,7 +77,10 @@ see [audit setup and limits](docs/daemon.md#implemented-audit-ingestion).
 Root-owned empty canaries, bounded rotation, mount-view absence proofs and
 fanotify/inotify observation are implemented; completed native opens can nominate
 only with fresh independent target proof. See [canary setup and limits](docs/daemon.md#implemented-host-canaries).
-Managed network rules remain pending.
+Optional nftables rules use a measured rootful veth peer, rule readback and a
+fresh dropped-packet witness. Status separates packet attribution, verified
+enforcement and supplemental conntrack context. Rootless and shared network
+paths report gaps. See [network setup and limits](docs/daemon.md#implemented-network-observation-and-rules).
 Continuous pre-execution coverage is always refused
 until a tested launch hook exists. Managed launches no longer use `--replace`;
 an existing name must be resolved explicitly.

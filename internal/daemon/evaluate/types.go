@@ -44,6 +44,12 @@ type ObjectProof struct {
 	AbsentFromTarget  bool
 	At, ValidUntil    time.Time
 }
+type NetworkProof struct {
+	TargetRef, Source, Table string
+	Interface                int
+	Namespace                uint64
+	At, ValidUntil           time.Time
+}
 type EventInput struct {
 	Target                                     Target
 	Observation                                source.Observation
@@ -53,6 +59,7 @@ type EventInput struct {
 	HostNamespaces                             map[string]uint64
 	HostNamespacesAt, HostNamespacesValidUntil time.Time
 	Object                                     *ObjectProof
+	Network                                    *NetworkProof
 }
 type SnapshotInput struct {
 	Target Target
@@ -65,6 +72,7 @@ type Evidence struct {
 	Snapshot                 *finding.Finding    `json:"snapshot,omitempty"`
 	Scan                     *finding.Scan       `json:"scan,omitempty"`
 	Object                   *ObjectProof        `json:"object_proof,omitempty"`
+	Network                  *NetworkProof       `json:"packet_proof,omitempty"`
 	Task                     *TaskProof          `json:"task_proof,omitempty"`
 	HostNamespaces           map[string]uint64   `json:"host_namespaces,omitempty"`
 	HostNamespacesAt         time.Time           `json:"host_namespaces_at,omitempty"`

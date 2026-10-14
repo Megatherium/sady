@@ -80,6 +80,9 @@ func (s *Service) consumeObservations(ctx context.Context) {
 			cancelWait()
 			return
 		}
+		if s.consumeNetwork(ctx, obs) {
+			continue
+		}
 		call, cancel := context.WithTimeout(ctx, verify.ScanTimeout)
 		if s.canaries != nil && obs.ObjectDevice != 0 && obs.ObjectInode != 0 {
 			lookup, done := context.WithTimeout(call, canary.LookupTimeout)

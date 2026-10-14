@@ -56,8 +56,8 @@ type Spec struct {
 	// Resources are non-security resource limits.
 	Resources Resources `yaml:"resources,omitempty"`
 
-	// Network configures egress policy; the policy is enforced from the
-	// host, we only document and verify the intent.
+	// Network records egress intent. Host enforcement requires separately
+	// opted-in, measured daemon rules; rootless/shared paths may remain gaps.
 	Network Network `yaml:"network,omitempty"`
 
 	// Policy lists capabilities the workload may keep. Everything else is
@@ -124,7 +124,7 @@ type Resources struct {
 type Network struct {
 	// Mode is "private" (default, own netns) or "slirp4netns"/"pasta".
 	Mode string `yaml:"mode,omitempty"`
-	// DisallowHostAccess is intent documentation for host-side nftables.
+	// DisallowHostAccess is intent until corresponding host rules are verified.
 	DisallowHostAccess bool     `yaml:"disallow_host_access,omitempty"`
 	AllowedEgress      []string `yaml:"allowed_egress,omitempty"`
 	DNS                []string `yaml:"dns,omitempty"`

@@ -100,6 +100,9 @@ func (r *Reducer) Event(in EventInput) Result {
 	now := r.now()
 	r.prune(now)
 	o := in.Observation
+	if o.Kind == "network.egress" {
+		return r.networkEvent(in, now)
+	}
 	// No speculative rules or retained history for ordinary fork telemetry.
 	if IsLifecycle(o.Kind) && in.Target.Monitoring && in.Target.IdentityReady && in.Attribution.Confidence == "matched" && in.Attribution.TargetRef == in.Target.Ref && sourceReady(in, source.EventTime) && !NeedsTaskProof(o, in.Source) {
 		return Result{}

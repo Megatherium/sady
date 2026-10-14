@@ -31,12 +31,13 @@ resources:
   pids_limit: 1024
 
 network:
-  # Enforced host-side; recorded here so the intent is auditable.
+  # Host enforcement requires opted-in, measured daemon rules; inspect status.
   mode: private
   disallow_host_access: true
   allowed_egress:
     - internet
     - dns
+  dns: [1.1.1.1] # Numeric egress exception; configure the workload resolver separately.
 
 # Policy. Only the fields you write are honoured; everything omitted falls
 # back to the strict default. To turn a default OFF, state it as false, e.g.

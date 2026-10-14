@@ -13,7 +13,7 @@ launch:
   require_continuous_events: false
 sources:
   audit_manage: false # Opt-in owned denial rules; existing host audit policy stays intact.
-  nft_manage: false
+  nft_manage: false # Opt-in rules for verified rootful veth targets; rootless paths remain gaps.
   prefer: [ebpf, external_sensor, audit, poll]
   falco_json: "" # Optional root-owned Falco JSON output; see docs/daemon.md.
 canary:

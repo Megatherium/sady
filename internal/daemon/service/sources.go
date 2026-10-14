@@ -9,17 +9,13 @@ import (
 	"github.com/sloth/sady/internal/daemon/sensor/canary"
 	"github.com/sloth/sady/internal/daemon/sensor/falco"
 	"github.com/sloth/sady/internal/daemon/sensor/kernel"
+	"github.com/sloth/sady/internal/daemon/sensor/network"
 	"github.com/sloth/sady/internal/daemon/source"
 	"github.com/sloth/sady/internal/spec"
 )
 
-func newSources(c config.Config) (*source.Supervisor, *canary.Adapter) {
+func newSources(c config.Config) (*source.Supervisor, *canary.Adapter, *network.Adapter) {
 	s := source.New(source.Options{})
-	register := func(name string, caps ...source.Capability) {
-		if err := s.Register(source.Unavailable(name, name+" adapter is not implemented", caps...)); err != nil {
-			panic(err) // Static internal catalog; invalid registrations are a code bug.
-		}
-	}
 	native := kernel.New()
 	for _, adapter := range []source.Source{native, falco.New(c.Sources.FalcoJSON), audit.New(c.Sources.AuditManage)} {
 		if err := s.Register(adapter); err != nil {
@@ -39,10 +35,11 @@ func newSources(c config.Config) (*source.Supervisor, *canary.Adapter) {
 			panic(err)
 		}
 	}
-	if c.Sources.NftManage {
-		register("network", source.Capability{Objective: source.Egress, Mode: source.Event, NeedsAttribution: true})
+	networks := network.New(c.Sources.NftManage)
+	if err := s.Register(networks); err != nil {
+		panic(err)
 	}
-	return s, canaries
+	return s, canaries, networks
 }
 
 func (s *Service) evaluate(r spec.DaemonRequirements, bindingReady bool, bindingReason string, target source.Target) ([]Requirement, []string) {
@@ -53,6 +50,7 @@ func (s *Service) evaluate(r spec.DaemonRequirements, bindingReady bool, binding
 	}
 	rows := source.CoverageFor(s.sourceStatuses(), target)
 	s.applyCanaryCoverage(rows, target.Ref)
+	s.applyNetworkCoverage(rows, target.Ref, target.Ref != "")
 	return evaluateCoverage(r, bindingReady, bindingReason, rows)
 }
 

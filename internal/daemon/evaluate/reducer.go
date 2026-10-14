@@ -204,6 +204,10 @@ func cloneEvidence(e Evidence) Evidence {
 		object := *e.Object
 		e.Object = &object
 	}
+	if e.Network != nil {
+		network := *e.Network
+		e.Network = &network
+	}
 	e.HostNamespaces = maps.Clone(e.HostNamespaces)
 	if e.Source != nil {
 		src := *e.Source

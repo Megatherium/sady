@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sloth/sady/internal/daemon/sensor/network"
 	"github.com/sloth/sady/internal/daemon/source"
 	"github.com/sloth/sady/internal/finding"
 	"github.com/sloth/sady/internal/hostproc"
@@ -158,12 +159,14 @@ func (s *Service) pollTarget(ctx context.Context, job pollJob) {
 	defer cancel()
 	st, err := s.inspectID(callCtx, job.target.Key.StoreID, job.target.Key.ContainerID)
 	var rep finding.Report
+	var networkMode string
 	if err != nil {
 		stats.Reason = err.Error()
 		stats.Scan.TimedOut = callCtx.Err() == context.DeadlineExceeded || isDeadline(err)
 	} else if st.ID != job.target.Key.ContainerID || !st.Running || !boundStateMatches(job.target, st) {
 		stats.Reason = "bound identity is no longer running and verified"
 	} else {
+		networkMode = st.NetworkMode
 		v := job.verifier
 		if v == nil {
 			v = s.verifier
@@ -221,6 +224,22 @@ func (s *Service) pollTarget(ctx context.Context, job pollJob) {
 		} else {
 			s.canaries.Forget(target.Key.String())
 		}
+	}
+	if s.networks != nil {
+		measurement, done := context.WithTimeout(ctx, network.CallTimeout)
+		if target.Phase == "monitoring" && stats.Scan.IdentityVerified && stats.Scan.Complete {
+			st, _ := s.Config.Store(target.Key.StoreID)
+			v := s.networks.Refresh(measurement, network.Target{Ref: target.Key.String(), StoreKind: st.Kind, Mode: networkMode, Init: state.Init, Policy: job.policy.Network})
+			s.queueCollector("network_status", struct {
+				TargetRef string       `json:"target_ref"`
+				Network   network.View `json:"network"`
+			}{target.Key.String(), v})
+		} else {
+			if err := s.networks.Forget(measurement, target.Key.String()); err != nil {
+				slog.WarnContext(ctx, "network rule cleanup failed", "target_ref", target.Key.String(), "error", err)
+			}
+		}
+		done()
 	}
 	if rep.Scan == nil {
 		rep = finding.Report{Subject: target.Key.ContainerID, Time: now, Scan: &stats.Scan}

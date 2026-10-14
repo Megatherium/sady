@@ -1,11 +1,11 @@
 ---
 # sady-pgiq
-title: Validate native eBPF, audit, canary and Falco adapters on live hosts
+title: Validate daemon sensor and network adapters on live hosts
 status: todo
 type: task
 priority: low
 created_at: 2026-09-30T12:47:20Z
-updated_at: 2026-10-13T19:04:56Z
+updated_at: 2026-10-14T08:08:34Z
 parent: sady-hhq1
 blocked_by:
     - sady-32z0
@@ -43,3 +43,11 @@ Use a disposable supported Linux x86_64 host with cgroup v2, readable BTF and us
 - [ ] Exercise rootless and rootful target mount views, differently named bind mounts, single-file aliases, host procfs exposure, target restarts/namespace changes, hardlinks, directory replacement, rename/deletion and bounded old-generation/crash cleanup. Verify ambiguous or stale views cannot supply object proof.
 - [ ] Exercise native security_file_open attempts and successful vfs_open returns on each supported canary filesystem. Confirm the seventh attachment passes its own fresh witness, unsuccessful/inherited/passed-fd or unsupported filesystem paths cannot invent success, and only a healthy source with a prior matching absence lease can nominate canary.access.
 - [ ] With attribution and remote delivery active, confirm daemon canary witnesses produce no host-alert/collector noise, host-admin access is not assigned to a target, inotify fallback stays unattributed, and overflow/watcher exit/missed witnesses/downstream loss disarm coverage.
+
+## Network validation added by sady-4f5k
+
+- [ ] Run SADY_TEST_NETWORK=1 TestNativeNetworkOnLiveHost on a disposable privileged Linux host; record kernel, nft, iproute2 and Podman versions, native peer/readback/witness results, and confirmed preservation of operator tables.
+- [ ] Exercise real rootful bridge targets with host/LAN/metadata, IPv4/IPv6, DNS/port exceptions, existing flows, extra interfaces, shared namespaces, restart/PID/veth reuse, and firewall/TC redirect ordering. Confirm unsupported paths remain gaps and no initial launch enforcement is claimed.
+- [ ] Probe actual pasta/slirp4netns helpers across rootless network modes; document exclusive ownership evidence or the current exclusion. Never install a helper-wide rule or promote source-IP/UID joins into matched packet coverage.
+- [ ] Test NFLOG sequence/socket/downstream loss and sustained packet bursts, independent enforcement/observation health, stale target-table removal, multiple manager locks, crashes/partial installation/lost echo, table replacement and operator changes during rollback. Confirm generated witness traffic produces no findings or collector evidence.
+- [ ] Record conntrack availability, original-tuple context and ambiguity/zone limits; context and an empty flow table must never satisfy denied-attempt attribution or enforcement.

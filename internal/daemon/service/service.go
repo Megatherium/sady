@@ -24,6 +24,7 @@ import (
 	"github.com/sloth/sady/internal/daemon/identity"
 	"github.com/sloth/sady/internal/daemon/protocol"
 	"github.com/sloth/sady/internal/daemon/sensor/canary"
+	"github.com/sloth/sady/internal/daemon/sensor/network"
 	"github.com/sloth/sady/internal/daemon/source"
 	"github.com/sloth/sady/internal/daemon/store"
 	"github.com/sloth/sady/internal/engine"
@@ -125,6 +126,7 @@ type TargetStatus struct {
 	Attribution identity.TargetHealth `json:"attribution"`
 	Evaluation  ruleeval.Status       `json:"evaluation"`
 	Canary      *canary.View          `json:"canary,omitempty"`
+	Network     *network.View         `json:"network,omitempty"`
 }
 
 type Status struct {
@@ -184,6 +186,7 @@ type Service struct {
 	compactAtBytes     int64
 	sources            *source.Supervisor
 	canaries           *canary.Adapter
+	networks           *network.Adapter
 	policies           map[string]*spec.Spec
 	polls              map[string]*pollSlot
 	verifier           *verify.Verifier
@@ -221,7 +224,7 @@ func newWithInventories(c config.Config, inventories map[string]engine.Inventory
 		locks[store.ID] = make(chan struct{}, 1)
 	}
 	s := &Service{Config: c, prepared: make(map[string]prepared), bindingAttempts: make(map[string]bindingAttempt), targets: make(map[string]BoundTarget), incidents: make(map[string]Incident), inventories: inventories, reconcileLocks: locks, pendingRemovals: make(map[string]map[string]struct{}), lastEventReconcile: make(map[string]time.Time), bootID: string(bytes.TrimSpace(bootID)), storeTimeout: timeout, prepareTTL: defaultPrepareTTL, compactAtBytes: compactGrowthBytes, policies: make(map[string]*spec.Spec), polls: make(map[string]*pollSlot), verifier: verify.New()}
-	s.sources, s.canaries = newSources(c)
+	s.sources, s.canaries, s.networks = newSources(c)
 	s.identities = identity.New(s.bootID, nil, nil)
 	s.identityScans = make(chan identityScan, 1)
 	s.rules = ruleeval.New(nil)
@@ -591,6 +594,16 @@ func (s *Service) status(storeID string, uid uint32) Status {
 		snapshot := s.pollStatusLocked(target, time.Now())
 		applyPollCoverage(coverage, snapshot, target.Phase == "monitoring" && s.pollRunning)
 		s.applyCanaryCoverage(coverage, target.TargetRef)
+		s.applyNetworkCoverage(coverage, target.TargetRef, target.Phase == "monitoring")
+		var networkView *network.View
+		if s.networks != nil {
+			v := s.networks.View(target.TargetRef)
+			if target.Phase != "monitoring" {
+				v.Attribution, v.Enforced, v.Conntrack = false, false, false
+				v.Reason = "target is no longer verified and monitoring"
+			}
+			networkView = &v
+		}
 		var canaryView *canary.View
 		if s.canaries != nil {
 			v := s.canaries.View(target.TargetRef)
@@ -600,7 +613,7 @@ func (s *Service) status(storeID string, uid uint32) Status {
 			}
 			canaryView = &v
 		}
-		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage, Snapshot: snapshot, Attribution: attribution, Evaluation: s.rules.Status(target.Key.String()), Canary: canaryView})
+		result.Targets = append(result.Targets, TargetStatus{BoundTarget: target, Coverage: coverage, Snapshot: snapshot, Attribution: attribution, Evaluation: s.rules.Status(target.Key.String()), Canary: canaryView, Network: networkView})
 		if target.Phase == "monitoring" {
 			result.Binding = "active"
 			result.Coverage[0].Met = true
