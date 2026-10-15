@@ -91,6 +91,11 @@ launches retain the spec's breach action. See [action verification and limits](d
 The daemon combines its host launch requirements with workload minimums; a
 workload cannot weaken the host requirements.
 
+For installation as a root-owned systemd service, socket authorization,
+collector deadman setup and frozen-target recovery, see the
+[operator runbook](docs/operations.md). `make build` and `sudo make install`
+provide the service layout with initial root-only, observe-only configuration.
+
 Exit codes: `0` nothing high or worse, `1` a high finding, `2` a critical
 finding, `3` the monitor itself failed.
 

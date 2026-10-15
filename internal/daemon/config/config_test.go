@@ -66,3 +66,16 @@ func TestStoreAuthorizationConfiguration(t *testing.T) {
 		t.Fatal("accepted relative store endpoint")
 	}
 }
+
+func TestPackagedServiceDefaultsRemainRootOnlyAndObserveOnly(t *testing.T) {
+	c, err := Load("../../../examples/daemon-service.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.AllowedUsers) != 1 || c.AllowedUsers[0] != 0 || len(c.Stores) != 1 || c.Stores[0].OwnerUID != 0 || c.Stores[0].Kind != "rootful" || c.SocketGID != nil {
+		t.Fatalf("packaged config grants non-root access: %+v", c)
+	}
+	if c.Interdict.Action != "log" || c.Canary.Enabled || c.Sources.AuditManage || c.Sources.NftManage || c.Collector.URL != "" {
+		t.Fatalf("packaged config enables side effects: %+v", c)
+	}
+}

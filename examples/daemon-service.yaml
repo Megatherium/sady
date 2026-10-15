@@ -1,0 +1,27 @@
+# Installed service defaults: root-only, observe-only, no host policy writes.
+# See docs/operations.md to authorize users and configure their Podman stores.
+socket: /run/sady/daemon.sock
+# socket_gid: <numeric GID of the service's sady group>
+state_dir: /var/lib/sady
+allowed_users: [0]
+stores:
+  - id: root
+    owner_uid: 0
+    kind: rootful
+    socket: /run/podman/podman.sock
+launch:
+  on_daemon_absent: warn_local
+sources:
+  audit_manage: false
+  nft_manage: false
+  prefer: [ebpf, external_sensor, audit, poll]
+canary:
+  enabled: false
+collector:
+  url: ""
+  heartbeat: 10s
+  max_spool_bytes: 1073741824
+interdict:
+  action: log
+  auto_rules: [canary.access, boundary.host_namespace]
+  require_confirmed_identity: true

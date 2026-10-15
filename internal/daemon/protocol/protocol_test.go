@@ -132,6 +132,25 @@ func TestFrameRejectsOversizedResponse(t *testing.T) {
 	}
 }
 
+func TestNewClientRejectsOlderDaemonReply(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sady.sock")
+	l, err := Listen(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, l, handlerFunc(func(context.Context, Peer, Request) Response {
+			return Response{Version: 1, Data: "old daemon reply"}
+		}))
+	}()
+	defer func() { cancel(); <-done }()
+	if _, err := Call(t.Context(), path, Request{Method: "status"}); err == nil || !strings.Contains(err.Error(), "protocol version 1") {
+		t.Fatalf("accepted v1 daemon reply: %v", err)
+	}
+}
+
 func TestListenRejectsActiveAndRecoversStaleSocket(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sady.sock")
 	l, err := Listen(path, nil)

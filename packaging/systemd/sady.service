@@ -1,0 +1,36 @@
+[Unit]
+Description=Sady host containment observer
+Documentation=https://github.com/sloth/sady
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=root
+Group=sady
+ExecStart=/usr/local/bin/sady daemon -f /etc/sady/daemon.yaml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45s
+KillMode=control-group
+UMask=0077
+RuntimeDirectory=sady
+RuntimeDirectoryMode=0750
+StateDirectory=sady
+StateDirectoryMode=0700
+WorkingDirectory=/
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sady
+# Host mount/user/PID/network namespaces and the complete proc view are required.
+# See docs/operations.md before adding namespace, filesystem or syscall sandboxing.
+
+[Install]
+WantedBy=multi-user.target

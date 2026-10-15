@@ -38,7 +38,8 @@ usage:
   sady version                          show version and engine info
   sady daemon    -f daemon.yaml          serve the host control socket
   sady status    --socket path [--store id]
-  sady reprobe   --socket path           report current source coverage
+  sady coverage  --socket path [--store id]  read-only status with coverage
+  sady reprobe   --socket path           refresh source attachments (root)
   sady reset     --socket path --target key
   sady unfreeze  --socket path --target key
 
@@ -94,7 +95,7 @@ func run(args []string) error {
 		return cmdVerify(args[1:])
 	case "daemon":
 		return cmdDaemon(args[1:])
-	case "status", "reprobe", "reset", "unfreeze":
+	case "status", "coverage", "reprobe", "reset", "unfreeze":
 		return cmdControl(args[0], args[1:])
 	default:
 		fmt.Print(usage)
@@ -144,6 +145,9 @@ func cmdControl(method string, args []string) error {
 		return err
 	}
 	req := protocol.Request{Method: method, StoreID: *store}
+	if method == "coverage" {
+		req.Method = "status" // Same authorization and versioned status schema.
+	}
 	if method == "reset" || method == "unfreeze" {
 		if *target == "" {
 			return fmt.Errorf("%s requires --target", method)

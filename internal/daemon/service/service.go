@@ -135,6 +135,7 @@ type Status struct {
 	Attribution     identity.Health  `json:"attribution"`
 	HostAlerts      []identity.Alert `json:"host_alerts,omitempty"`
 	StoreID         string           `json:"store_id,omitempty"`
+	Stores          []StoreStatus    `json:"stores"`
 	Binding         string           `json:"binding"`
 	Coverage        []Requirement    `json:"coverage"`
 	Targets         []TargetStatus   `json:"targets,omitempty"`
@@ -618,7 +619,7 @@ func (s *Service) coverage(storeID string, statuses []source.Status) []Requireme
 
 func (s *Service) status(storeID string, uid uint32) Status {
 	statuses := s.sourceStatuses()
-	result := Status{StoreID: storeID, Binding: "no active bound target", Coverage: s.coverage(storeID, statuses), RecoveryWarning: s.recoveryWarning, Journal: s.journalHealth(), Sources: statuses}
+	result := Status{StoreID: storeID, Stores: s.storeStatuses(storeID, uid), Binding: "no active bound target", Coverage: s.coverage(storeID, statuses), RecoveryWarning: s.recoveryWarning, Journal: s.journalHealth(), Sources: statuses}
 	result.Attribution = s.identities.Status()
 	if s.outbox != nil {
 		result.Collector = s.outbox.Status()
@@ -816,6 +817,8 @@ func (s *Service) observeEvent(ctx context.Context, storeID string, event engine
 // Run keeps bound targets under independent reconciliation after client exit.
 func (s *Service) Run(ctx context.Context) {
 	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() { defer workers.Done(); s.reportHealth(ctx) }()
 	workers.Add(1)
 	go func() { defer workers.Done(); s.consumeObservations(ctx) }()
 	workers.Add(1)

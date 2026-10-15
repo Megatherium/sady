@@ -344,6 +344,14 @@ examples/daemon.yaml`. The socket uses protocol version 2 with a four-byte
 big-endian length prefix and a 1 MiB JSON message limit. Each connection
 handles one request. `SO_PEERCRED` authorizes registration against the
 operator-configured store owner; `reprobe`, `reset` and `unfreeze` require root.
+`sady coverage` is a read-only alias of `status`. The packaged systemd unit,
+root-owned installation layout, socket group setup, collector deadman setup
+and incident recovery procedures are in the [operator runbook](operations.md).
+Store trust/limitations are exposed in status, including the rootless engine
+readback boundary. Startup logs each store's trust and source health; a
+one-second sampled reporter logs source state/session/loss/reason transitions
+without repeating unchanged health-check timestamps. Socket availability and
+systemd's active state are not claims that probes or coverage are ready.
 Unsupported protocol versions return `incompatible_version` and the supported
 version list. Status and prepare report binding and source gaps explicitly.
 Busy connections receive `server_busy`; shutdown stops accepting new work and
