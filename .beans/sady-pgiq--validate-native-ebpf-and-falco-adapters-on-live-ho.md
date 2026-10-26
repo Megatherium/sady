@@ -5,7 +5,7 @@ status: todo
 type: task
 priority: low
 created_at: 2026-09-30T12:47:20Z
-updated_at: 2026-10-14T08:57:04Z
+updated_at: 2026-10-15T08:11:09Z
 parent: sady-hhq1
 blocked_by:
     - sady-32z0
@@ -59,3 +59,7 @@ Use a disposable supported Linux x86_64 host with cgroup v2, readable BTF and us
 - [ ] Crash the daemon before action and after pause/kill but before result persistence; confirm only pending decisions resume, already-applied state suppresses a second command, and completed/uncertain/reset incidents never auto-rearm. Exercise container restart, PID/cgroup/name reuse and endpoint timeout without redirecting action.
 - [ ] Run a bound CLI alongside the daemon, attach another CLI to the managed target, and disrupt the bind reply after commit. Confirm one breach actor, v1 launch refusal by the v2 socket, retained local-only actions, serialized root reset/unfreeze, and persistent pause after daemon exit. Verify the documented out-of-band full-ID unpause procedure.
 - [ ] Migrate an attributable task outside the target cgroup before pause/kill, confirm the task is not signalled as a host PID, and retain its potentially-uncontained count and explicit uncertainty. Compare rootless engine readback against independent host observations and report falsifiable store claims as the documented trust boundary.
+
+## Available-host evidence (2026-10-15)
+
+See docs/validation.md. On Fedora 44 / Linux 7.2.8 / Podman 5.8.7 as UID 1000, TestNativeRecordABIAndHostCORERelocations passed all seven programs against readable host BTF, and TestNativePolicyInIsolatedNamespace passed with real veth/NFLOG/nftables in a fresh unprivileged user/network namespace. These do not establish privileged host attachment, packet attribution or the 10,000-syscall burst gate. The foreground workflow reports absent audit/eBPF/Falco/host-network mechanisms with concrete reasons. Verified containment action readback on crun delegated /container init cgroups remains unsupported (sady-z3ap). All privileged acceptance items above remain unchecked.

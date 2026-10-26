@@ -196,6 +196,9 @@ go test ./...                        # unit tests, no container needed
 go test -tags integration ./...      # real containers via podman
 ```
 
+The opt-in daemon recovery workflow, recorded host results and outstanding
+privileged release gates are in [docs/validation.md](docs/validation.md).
+
 ## Known limits
 
 - Egress policy is recorded in the spec and verified only as "not the host
