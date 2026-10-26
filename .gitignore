@@ -2,6 +2,7 @@
 /sady
 *.test
 *.out
+/docs/local
 
 # Logs
 *.log
