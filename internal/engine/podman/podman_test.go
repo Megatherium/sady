@@ -72,6 +72,20 @@ const inspectFixture = `[
   }
 ]`
 
+func TestDecodeInspectPausedRetainsLiveIdentity(t *testing.T) {
+	// Podman 5.8.7 readback after `podman pause` reports this combination.
+	paused := strings.Replace(inspectFixture, `"Status": "running"`, `"Status": "paused"`, 1)
+	paused = strings.Replace(paused, `"Running": true`, `"Running": false`, 1)
+	paused = strings.Replace(paused, `"Paused": false`, `"Paused": true`, 1)
+	st, err := DecodeInspect([]byte(paused))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Running || !st.Paused || st.Status != "paused" || st.PID != 619998 || st.CgroupPath != "/user.slice/user-1000.slice/libpod-0376e97f.scope" {
+		t.Fatalf("paused container lost live identity: %+v", st)
+	}
+}
+
 func TestDecodeInspectMapsSecurityFields(t *testing.T) {
 	st, err := DecodeInspect([]byte(inspectFixture))
 	if err != nil {

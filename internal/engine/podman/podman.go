@@ -438,12 +438,15 @@ func decodeInspect(raw []byte) (engine.State, error) {
 	bounding := d.BoundingCaps
 
 	st := engine.State{
-		ID:              d.ID,
-		Name:            strings.TrimPrefix(d.Name, "/"),
-		Image:           d.ImageName,
-		Created:         parseTime(d.Created),
-		Status:          d.State.Status,
-		Running:         d.State.Running,
+		ID:      d.ID,
+		Name:    strings.TrimPrefix(d.Name, "/"),
+		Image:   d.ImageName,
+		Created: parseTime(d.Created),
+		Status:  d.State.Status,
+		// Podman reports Running=false for paused containers. Their init and
+		// cgroup are still live: preserve identity checks and allow verified
+		// freeze readback/unfreeze rather than classifying them as exited.
+		Running:         d.State.Running || d.State.Paused,
 		Paused:          d.State.Paused,
 		PID:             d.State.Pid,
 		ExitCode:        d.State.ExitCode,

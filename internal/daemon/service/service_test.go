@@ -120,6 +120,49 @@ func managedState(t *testing.T, p PrepareResult, s spec.Spec) engine.State {
 	}
 }
 
+func TestPausedPodmanReconciliationKeepsIdentityGuards(t *testing.T) {
+	for _, change := range []string{"unchanged", "pid reused", "cgroup changed"} {
+		t.Run(change, func(t *testing.T) {
+			inv := &fakeInventory{states: map[string]engine.State{}}
+			s := NewWithInventories(testConfig(uint32(os.Getuid())), map[string]engine.Inventory{"mine": inv})
+			target, st := bindForPolling(t, s, inv)
+			if change == "pid reused" {
+				st.PID++
+			}
+			if change == "cgroup changed" {
+				st.CgroupPath += "-other"
+			}
+			// Exercise the real adapter boundary: paused Podman readback has
+			// Running=false while the init still needs live identity checks.
+			raw, err := json.Marshal([]any{map[string]any{
+				"Id": st.ID, "Name": st.Name,
+				"State": map[string]any{"Status": "paused", "Running": false, "Paused": true,
+					"Pid": st.PID, "CgroupPath": st.CgroupPath, "StartedAt": st.StartedAt},
+				"Config": map[string]any{"Labels": st.Labels, "CreateCommand": st.CreateCommand},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err = podman.DecodeInspect(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inv.states[st.ID] = st
+			if err := s.ReconcileStore(t.Context(), "mine"); err != nil {
+				t.Fatal(err)
+			}
+			got := s.status("mine", uint32(os.Getuid())).Targets[0]
+			want := "uncertain"
+			if change == "unchanged" {
+				want = "monitoring"
+			}
+			if got.Phase != want || got.Key != target.Key {
+				t.Fatalf("paused %s: phase=%s want=%s target=%+v", change, got.Phase, want, got)
+			}
+		})
+	}
+}
+
 func TestBindConsumesLaunchAndReconcilesWithoutClient(t *testing.T) {
 	uid := uint32(os.Getuid())
 	inv := &fakeInventory{states: map[string]engine.State{}}

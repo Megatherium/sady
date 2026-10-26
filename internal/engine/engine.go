@@ -33,7 +33,9 @@ type State struct {
 	StartedAt time.Time
 
 	// Status is the raw engine status string: running, exited, ...
-	Status  string
+	Status string
+	// Running includes paused containers, whose processes and cgroups remain
+	// live. Paused separately describes suspension of those processes.
 	Running bool
 	Paused  bool
 	// PID is the host PID of the workload's init, 0 if not running.
